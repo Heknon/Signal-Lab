@@ -27,37 +27,69 @@ checks:
     where: {name: GET, resource: {service.namespace: shop}}
     count: {min: 10}
 hints:
-  - "In `trace_statements`, use `context: span` for span attributes and `context: resource` for the resource."
-  - "`replace_pattern(attributes[\"url.path\"], \"\\\\?.*\", \"\")` removes everything from `?` onwards."
-  - "Copy first: `set(attributes[\"url.path\"], attributes[\"http.target\"])`, then `delete_key(attributes, \"http.target\")`."
+  - "Define a `transform` processor with `error_mode: ignore` and `trace_statements:` containing two blocks—one with `context: span` and one with `context: resource`—and add it to `service.pipelines.traces.processors` before `batch`."
+  - "In `context: span`, run three statements in order: copy `attributes[\"http.target\"]` to `attributes[\"url.path\"]` (guarded by `where attributes[\"http.target\"] != nil`), strip from `?` onward with `replace_pattern(attributes[\"url.path\"], \"\\\\?.*\", \"\")`, then remove the old attribute with `delete_key(attributes, \"http.target\")`."
+  - "In `context: resource`, stamp the namespace with `set(attributes[\"service.namespace\"], \"shop\")`."
 ---
 
-An old service emits `http.target` (the pre-1.0 HTTP convention) with the
-full query string, so `/api/items?id=42&session=…` produces a different value
-for every request. You can't redeploy it this week, but you can fix its
-telemetry on the way through.
+A legacy service still emits `http.target` (the pre-1.0 HTTP semantic convention) and stuffs the entire query string into it—`/api/items?id=42&session=a81f3c...`. Every request produces a unique string, exploding cardinality and breaking dashboards written against modern `url.path`. You can't redeploy the legacy service this week, so you normalize its telemetry in flight at the Collector.
 
-The **transform** processor runs OTTL *statements*, not just conditions:
+## How the `transform` processor works
+
+Where `filter` only evaluates boolean conditions, the **`transform` processor** executes ordered **OTTL statements** that mutate telemetry in place. Statements are grouped by **context**, which decides *which layer* of the OTLP envelope `attributes[...]` points to:
+
+```text
+OTLP Trace Batch
+├── Resource  (context: resource) ──▶ service.name, deployment.environment.name, ...
+└── Spans     (context: span)     ──▶ name, status, attributes["..."], ...
+```
+
+Here is a parallel example that migrates a legacy `net.peer.name` attribute (such as `"db01.internal:5432"`) to `server.address`, strips the `:port` suffix, and stamps `deployment.environment.name` on the resource:
 
 ```yaml
 processors:
-  transform/legacy:
+  transform/normalize:
     error_mode: ignore
     trace_statements:
       - context: span
         statements:
-          - set(attributes["url.path"], attributes["http.target"]) where attributes["http.target"] != nil
-          - replace_pattern(attributes["url.path"], "\\?.*", "")
-          - delete_key(attributes, "http.target")
+          - set(attributes["server.address"], attributes["net.peer.name"]) where attributes["net.peer.name"] != nil
+          - replace_pattern(attributes["server.address"], ":[0-9]+$", "")
+          - delete_key(attributes, "net.peer.name")
       - context: resource
         statements:
-          - set(attributes["service.namespace"], "shop")
+          - set(attributes["deployment.environment.name"], "prod")
 ```
 
-Statements run in order, and the `where` clause guards each one. Contexts let
-you edit the span, its resource, its scope, or its events.
+Within each block, statements execute **top to bottom**:
+
+| Function | What it does |
+|---|---|
+| `set(target, value) where <cond>` | Assigns `value` to `target` only when `<cond>` is true |
+| `replace_pattern(target, regex, repl)` | Regex-replaces matches inside `target` in place |
+| `delete_key(attributes, "old.key")` | Removes a key from the current context's `attributes` map |
+
+Always copy before deleting, and guard copies with `where ... != nil` so spans that don't carry the old attribute aren't overwritten with `nil`.
+
+## Common traps
+
+> [!WARNING]
+> **Wrong context (`span` vs. `resource`):** Both contexts use `attributes[...]`! Putting `set(attributes["service.namespace"], "shop")` inside `context: span` writes a *span* attribute instead of a *resource* attribute—so resource-level grouping and checks won't see it.
+
+> [!TIP]
+> **Regex escaping in YAML:** In a double-quoted OTTL regex like `"\\?.*"`, the backslash must be doubled so OTTL receives `\?` (a literal question mark, not the regex `?` quantifier). Using an unquoted YAML scalar or single-quoted YAML string `'replace_pattern(attributes["url.path"], "\\?.*", "")'` keeps YAML from eating your backslashes.
 
 ## Try it
 
-Rename `http.target` to `url.path`, drop the query string, and add
-`service.namespace = shop` to the resource.
+`traffic.py` sends 12 `GET` spans from `legacy-api`, each carrying `http.target` with random `?id=...&session=...` query parameters.
+
+Add a `transform` processor that:
+1. Copies `http.target` to `url.path` on each span.
+2. Strips `?` and everything after it from `url.path`.
+3. Deletes `http.target`.
+4. Sets `service.namespace = "shop"` on the **resource**.
+
+Wire the processor into `service.pipelines.traces.processors` before `batch`.
+
+**What to look for:** inspect any `GET` span in the **Traces** tab. Under span attributes, `url.path` should be a clean path (`/api/items`, `/api/cart`, or `/api/search`) with no `http.target` left behind. Under resource attributes, `service.namespace` should be `shop`.
+

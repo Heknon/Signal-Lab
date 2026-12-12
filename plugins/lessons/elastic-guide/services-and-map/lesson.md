@@ -61,29 +61,58 @@ quiz:
       explanation: "inventory and payments are leaves. They still have outgoing spans (a simulated database and a simulated payment provider), but those are dependencies, not instrumented services."
       hint: On the map, which service nodes have no arrows leaving them toward another service?
 hints:
-  - "Kibana → Observability → APM → **Services** lists every `service.name` that sent data."
-  - "Click a service for its Overview: latency, throughput, failed transaction rate, and the Transactions table."
+  - "Start at Kibana → Observability → APM → **Services** to see every `service.name` reporting traces, along with latency, throughput, and failed transaction rate."
+  - "Click a service name to open its Overview and **Transactions** table—each row is a transaction group named after an incoming server span."
+  - "Open the **Service map** (or expand a single `POST /api/checkout` trace waterfall) to see outgoing arrows from each service and identify leaves that call no other instrumented service."
 ---
 
-Kibana's APM app is built on traces. Open **Kibana APM** below and you land
-on the **service inventory**: one row per `service.name`, with latency,
-throughput and failed transaction rate.
+You just got paged about a checkout slowdown in a microservices shop you have never touched before. Before you grep logs or dig into code, you need a map: which services exist, which endpoints each one owns, and who calls whom. Kibana APM builds that view automatically from distributed traces.
 
-Elastic uses its own words for OpenTelemetry concepts:
+## How OpenTelemetry maps into Elastic APM
 
-| OpenTelemetry | Elastic APM |
+OpenTelemetry treats everything as a **span**. Elastic APM splits those spans into two tiers so the UI can distinguish "work a service was asked to do" from "sub-operations it performed while doing it":
+
+```text
+Incoming request
+  │
+  ▼
+[api-gateway]  POST /orders       ◄── OTel SERVER span   → Elastic "transaction"
+  ├─ serialize-body               ◄── OTel INTERNAL span → Elastic "span"
+  └─ HTTP POST auth/verify        ◄── OTel CLIENT span   → Elastic "span"
+       │
+       ▼
+     [auth]    POST /verify       ◄── OTel SERVER span   → Elastic "transaction"
+       └─ SELECT users            ◄── OTel CLIENT span   → Elastic "span"
+```
+
+One end-to-end trace therefore contains **one transaction per service it passed through**, with all internal and outgoing calls nested inside as spans.
+
+| OpenTelemetry concept | Elastic APM equivalent |
 | --- | --- |
-| Server span (where a service receives a request) | **transaction** |
-| Every other span | **span** |
-| Span name of a server span, e.g. `POST /api/checkout` | `transaction.name`, grouped into a **transaction group** |
-| Span status `ERROR` / HTTP 5xx | `event.outcome: failure` |
-| Attributes Elastic has no field for, e.g. `app.user.tier` | `labels.app_user_tier` |
+| Server, consumer, or root span | **Transaction** (`processor.event: "transaction"`) |
+| Every other child span (client, internal, producer) | **Span** (`processor.event: "span"`) |
+| Server span name (e.g. `POST /verify`) | `transaction.name`, rolled up into a **transaction group** |
+| Span status `ERROR` or HTTP 5xx | `event.outcome: "failure"` |
+| Custom string attribute (e.g. `app.user.tier`) | `labels.app_user_tier` (numeric → `numeric_labels.*`) |
 
-Click into a service to see its transaction groups, then open the
-**Service map** to see how the services connect.
+## Navigating APM: inventory, groups, and map
+
+1. **Service inventory** (**APM → Services**): one row per `service.name` showing average/p95 latency, throughput (transactions per minute), and failed transaction rate. Use this to spot which services exist and where traffic concentrates.
+2. **Service overview & Transactions**: clicking a service opens its latency/throughput charts and its **Transactions** table. Every request with the same `transaction.name` is rolled into one **transaction group**, making it easy to compare fast endpoints against slow ones on the same service.
+3. **Service map**: Kibana reads parent/child links across spans to draw directed edges between services.
+
+> [!WARNING]
+> **Services vs. dependencies**: A leaf service can still make outgoing calls to a database or third-party API. If that downstream target isn't instrumented with its own `service.name`, APM shows it as a **dependency** rather than a service node.
 
 > [!NOTE]
-> The service map is a paid feature in self-managed Kibana. If Kibana asks
-> you to upgrade, start a free 30-day trial under **Stack Management →
-> License Management**, or answer the map questions from a trace instead: the
-> waterfall shows every service a request went through.
+> The Service map requires a trial or paid Elastic license in self-managed Kibana. If Kibana prompts you to upgrade, start a free 30-day trial under **Stack Management → License Management**, or answer the topology questions from a trace waterfall instead—every service a request touches appears in the waterfall.
+
+## Try it
+
+Open **Kibana APM** below. Start on the **Services** inventory, click into individual services to inspect their **Transactions** tables, and then open the **Service map** to trace how requests flow through the shop.
+
+**What to look for:**
+- Which endpoints appear under each service's **Transactions** tab, and how their latencies compare.
+- Which services have outgoing edges to other shop services, and which sit at the leaves of the call graph.
+- Use what you observe to answer the five quiz questions.
+

@@ -15,8 +15,8 @@ quiz:
         - {id: errors, label: "Errors"}
         - {id: duration, label: "Duration"}
       answer: none
-      explanation: "Traffic is Rate, Errors is Errors, Latency is Duration. The fourth, saturation, is the S of USE: how full the service's most constrained resource is. The golden signals are RED plus one look underneath."
-      hint: Match traffic, errors and latency to R, E and D.
+      explanation: "All three RED letters appear in the four golden signals: Traffic = Rate, Errors = Errors, Latency = Duration. The fourth signal, Saturation, is the S of USE—how full your most constrained resource is. Golden signals are RED plus one leading indicator from underneath."
+      hint: Match Traffic, Errors, and Latency directly against R, E, and D.
     - id: failed-latency
       prompt: "A dependency is down, so checkout fails fast: errors return in 3 ms instead of the usual 80 ms. What happens to an overall p95 latency panel?"
       options:
@@ -24,8 +24,8 @@ quiz:
         - {id: down, label: "It can go down, and the service looks faster while it's broken"}
         - {id: same, label: "Nothing: failed requests aren't counted in latency"}
       answer: down
-      explanation: "Fast failures pull the distribution down. That's why the SRE book says to track the latency of successful and failed requests separately, for example by filtering on `http_response_status_code`. A latency panel on its own can look better during an outage."
-      hint: What do many 3 ms requests do to a percentile?
+      explanation: "Fast 3 ms 500s flood the low end of the latency distribution and pull p95 *down*, making an outage look like a performance win on a combined latency graph. HTTP histograms record every request (including 5xx), which is why you must separate successful and failed request latency by status code."
+      hint: HTTP duration histograms include failed requests too. What does a flood of 3 ms responses do to p95?
     - id: symptom
       prompt: "Which of these is a **symptom**, in the sense the golden-signals advice uses it? Choose every one."
       multiple: true
@@ -36,8 +36,8 @@ quiz:
         - {id: pool, label: "The DB pool has 10 of 10 connections in use"}
         - {id: restart, label: "A pod restarted"}
       answer: [errors, latency]
-      explanation: "A symptom is something a user experiences: failed or slow requests. High CPU, a full pool or a restart are possible causes. They might hurt users, or they might be harmless (a pool at 10/10 with no queue is just busy). Page on symptoms, then use causes to diagnose."
-      hint: Would a user notice it directly?
+      explanation: "A symptom is direct user pain: failed requests (5xx) or slow responses (high p95). High CPU, a full connection pool, and a pod restart are internal *causes*—they may hurt users, or they may be completely harmless (autoscaling at 95% CPU, a busy pool with zero queue, or a rolling deploy). Page on symptoms; inspect causes to fix them."
+      hint: Ask whether an end user directly experiences the problem without looking at your infrastructure dashboards.
     - id: page-on
       prompt: "Which alert should wake someone up at 3 a.m.?"
       options:
@@ -46,8 +46,8 @@ quiz:
         - {id: restart, label: "Any pod restarted"}
         - {id: log, label: "Any ERROR log line"}
       answer: slo
-      explanation: "It's tied to user impact and to urgency. CPU at 90% may be fine or may be the very thing a well-sized autoscaler aims for; restarts and single error lines happen in healthy systems. Cause-based alerts like those page people for nothing, and people learn to ignore pages. The last two lessons in this module build that error-budget alert."
-      hint: Which one says users are affected, and that it's urgent?
+      explanation: "Only the error-budget burn alert proves both real user impact and urgency. CPU > 90% can be normal autoscaler headroom, pods restart routinely during deploys or node drains, and stray `ERROR` logs happen in healthy systems. Cause-based pages wake engineers for non-incidents and create alert fatigue."
+      hint: "A 3 a.m. page requires two things: real user impact *and* urgency that cannot wait until morning."
     - id: saturation-why
       prompt: "If you page on symptoms, why watch saturation at all?"
       options:
@@ -55,8 +55,8 @@ quiz:
         - {id: page, label: "It should be paged on too, as a fifth symptom"}
         - {id: none, label: "You shouldn't; it's only for capacity planning"}
       answer: leading
-      explanation: "Latency rises when a resource saturates, but only once the queue has formed. Saturation (a filling pool, a growing queue, memory heading for its limit) shows the problem earlier. Put it on dashboards and in low-urgency tickets, not pages, and use it to explain the symptom when one fires."
-      hint: Which comes first, the queue or the slow requests?
+      explanation: "Latency and errors only spike *after* a queue backs up or a resource runs out. Watching saturation (rising pool wait time, shrinking disk headroom, climbing memory) warns you hours or days early—ideal for dashboards and business-hours tickets, and immediately useful when diagnosing why a symptom page fired."
+      hint: Does a resource queue start forming before or after users see slow responses?
     - id: traffic-drop
       prompt: "Errors and latency are both perfect, but storefront traffic dropped 70% in the last ten minutes, at 2 p.m. on a weekday. What is the likely state of things?"
       options:
@@ -64,38 +64,55 @@ quiz:
         - {id: bad, label: "Something upstream is broken, such as DNS, the load balancer or the app, and requests are not reaching you"}
         - {id: chaos, label: "The latency chaos was turned off"}
       answer: bad
-      explanation: "Requests that never arrive can't fail. A sudden traffic drop with no seasonal reason is often the clearest sign of an outage in front of you. That's why traffic is a golden signal even though it isn't a sign of trouble on its own."
-      hint: Can a request that never arrives return an error?
+      explanation: "Requests that never reach your service can't return 5xx or show up as slow. A sharp, non-seasonal traffic drop is often the first signal of a broken DNS record, expired TLS certificate, or misconfigured load balancer upstream of your pods."
+      hint: If requests are failing at the load balancer or DNS layer, what do your application's error and latency panels show?
 hints:
-  - "Golden signals = RED (traffic, errors, latency) + saturation."
-  - "A symptom is what a user sees. A cause is what you find when you look for why."
+  - "Map the four golden signals directly to RED + USE: Traffic = Rate, Errors = Errors, Latency = Duration, Saturation = USE's S."
+  - "Test every alert candidate with one question: *is a user feeling pain right now, and is it urgent?* If not, it's a cause—put it on a dashboard or ticket, not a page."
 ---
 
-The Google SRE book's chapter on monitoring distributed systems suggests
-that if you can only measure four things about a user-facing system,
-measure these:
+Teams with 150 alert rules still get blindsided by outages. Engineers get woken at 3 a.m. because one pod hit 92% CPU during a traffic burst nobody noticed—so they start muting Slack channels. Then an expired TLS cert drops 70% of traffic at the load balancer, and not a single error-rate alert fires.
 
-| Golden signal | Means | RED | USE |
+Google's SRE book cuts through that noise with two ideas: the **four golden signals** and the discipline of **paging on symptoms, not causes**.
+
+## How the three frameworks overlap
+
+| Golden signal | What it measures | RED equivalent | USE equivalent |
 | --- | --- | --- | --- |
-| **Latency** | How long requests take, successful and failed separately | Duration | |
-| **Traffic** | How much demand there is | Rate | |
-| **Errors** | The share of requests that fail, explicitly (5xx) or implicitly (wrong content, too slow) | Errors | Errors, for resources |
-| **Saturation** | How full the most constrained resource is | | Saturation |
+| **Latency** | Time to serve requests (successes and failures separately) | Duration | — |
+| **Traffic** | Demand hitting the system (req/s, sessions, messages/s) | Rate | — |
+| **Errors** | Rate of explicit (5xx) or implicit (wrong payload, too slow) failures | Errors | Resource errors |
+| **Saturation** | How "full" the most constrained resource is | — | Saturation |
 
-The three methods overlap on purpose. RED is the golden signals minus
-saturation, written for microservices. USE is the view from underneath, one
-resource at a time.
+They aren't competing frameworks—they are lenses at different layers. RED is the golden signals for microservices; USE zooms into the finite resources underneath.
 
-## Symptoms and causes
+## Symptoms vs. causes
 
-The most useful idea in that chapter isn't the list. It's the split
-between **symptoms** (what users experience: errors, slowness, nothing
-loading) and **causes** (why: a full pool, a bad deploy, a dead node).
+```text
+  SYMPTOMS (user-facing pain)               CAUSES (internal mechanisms)
+  ───────────────────────────               ────────────────────────────
+  • 5xx error ratio burning SLO             • Pod CPU at 95%
+  • p95 latency > 500 ms                    • DB pool 10/10 in use
+  • Sudden 70% traffic drop                 • Single pod restart
+                                            • Stray ERROR log line
+         │                                           │
+         ▼                                           ▼
+   PAGE ON THESE                             DIAGNOSE WITH THESE
+  (few, always matter,                       (dashboards, traces,
+   catch unknown causes)                      business-hours tickets)
+```
 
-- **Alert on symptoms.** There are few of them, they always matter, and
-  they catch causes you never thought to monitor.
-- **Diagnose with causes.** Dashboards of resources, traces and logs are
-  for the investigation that follows the page.
+Paging on causes fails in both directions: it wakes you up when users are completely fine (a well-tuned autoscaler *should* run pods hot), and it misses novel failures you never wrote a cause rule for.
 
-A system with a hundred cause-based alerts pages people for things users
-never notice, and still misses the outage nobody predicted.
+> [!WARNING]
+> **The fast-failure latency trap:** Suppose normal checkout requests take **80 ms**, and a broken payment dependency causes requests to fail with HTTP 500 in **3 ms**. If your latency panel combines all status codes, a major outage floods the low buckets and pulls p95 *down*—making the service look faster while it is broken. Always split latency by success vs. failure.
+
+> [!TIP]
+> **Why keep Traffic as a golden signal?** Because requests that die at DNS, CDN, or the load balancer never reach your service to generate a 5xx. A sudden, unexplained drop in traffic is often your fastest clue that something upstream is down.
+
+## Try it
+
+Work through the 6 scenarios below to test your instincts on golden signals, symptom-based alerting, and failure modes.
+
+**What to look for:** Separate *what a user feels* (symptoms) from *why it happened* (causes), and watch how Saturation acts as an early warning without needing to page at 3 a.m.
+

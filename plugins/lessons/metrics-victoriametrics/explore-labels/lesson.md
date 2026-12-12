@@ -49,27 +49,52 @@ quiz:
       explanation: "The shop sets `OTEL_RESOURCE_ATTRIBUTES=deployment.environment.name=lab,...`. Resource attributes become labels on every metric the process sends, which is how you'd tell staging from production."
       hint: "Run `count by (deployment_environment_name) (inventory_stock)`, or use the label browser."
 hints:
-  - "Explore has a **Builder** mode (pick metric, labels and operations from menus) and a **Code** mode (type MetricsQL). Switch with the toggle above the query."
-  - "The label filter drop-downs only offer values that actually exist for the chosen metric."
+  - 'Explore has a **Builder** mode (pick metrics and label filters from drop-downs) and a **Code** mode (type MetricsQL with autocomplete). Toggle between them at the top right of the query editor.'
+  - 'In Builder mode, label drop-downs only list values that actually exist for the selected metric — no guessing required.'
+  - 'In Code mode, `count by (label_name) (metric_name)` switched to **Table** view gives an instant list of every distinct value of that label.'
 ---
 
-**Explore** is Grafana's scratchpad: one query, one graph, no dashboard to
-save. It's where you go to poke at data before you know what the panel
-should look like.
+Before you write a query on an unfamiliar service — or when you're five minutes into an incident — you rarely know the exact metric or label names off the top of your head. Is it `status`, `code`, or `http_response_status_code`? Which services even emit that metric?
 
-Open **Grafana Explore** below. The VictoriaMetrics data source is already
-selected. A few things worth knowing:
+**Grafana Explore** is built for this discovery loop: a disposable scratchpad with one query, one view, and no dashboard to save.
 
-- **Metrics browser / Builder**: pick a metric name and see every label it
-  has, with the values that occur. You can answer most questions here
-  without typing a query.
-- **Code** mode: type MetricsQL directly, with autocomplete for metric and
-  label names. **Shift + Enter** runs it.
-- **Table** view: switch the result to a table to read exact label values.
-- **Split**: compare two queries side by side.
+## Navigating Explore
+
+Open **Grafana Explore** using the link below (VictoriaMetrics is already selected as the data source):
+
+| Feature | When to use it |
+| --- | --- |
+| **Builder** mode | Pick a metric from the **Metrics browser** and open label drop-downs to see every label key and value that actually exists in the time range. |
+| **Code** mode | Write MetricsQL directly with autocomplete for metric and label names. Press **Shift + Enter** to run. |
+| **Table** view | Switch from Graph to Table whenever you want to read exact label values without hovering over overlapping lines. |
+| **Split** | Open a second Explore pane side by side to compare two metrics or time windows. |
+
+## Server vs. client HTTP metrics
+
+OpenTelemetry instruments both sides of an HTTP call separately, which is how you map service dependencies from metrics alone:
+
+```text
+[caller: checkout]  ──outgoing──▶  [callee: inventory]
+  emits: http_client_...             emits: http_server_...
+    service_name="checkout"            service_name="inventory"
+    server_address="inventory"         http_route="/reserve"
+```
+
+- **`http_server_*`**: incoming requests *handled by* `service_name`. Every HTTP service has these.
+- **`http_client_*`**: outgoing HTTP requests *made by* `service_name`, with `server_address` identifying who it called. Leaf services that don't call other HTTP services won't appear here at all.
+
+### Common traps
+
+- **Confusing `service_name` and `server_address` on client metrics.** `service_name` is always the *caller* (who emitted the metric); `server_address` is the *callee* (the target host).
+- **Reading labels off a crowded graph legend.** If you just want the unique values of a label, run `count by (label_name) (metric{...})` and switch to **Table** view.
 
 > [!TIP]
-> From Explore, **Add → Add to dashboard** turns the current query into a
-> panel. That's often the quickest way to start a dashboard.
+> Once an Explore query looks useful, click **Add → Add to dashboard** to turn it directly into a panel. It's often the fastest way to start a real dashboard.
 
-Answer the questions using Explore. Every answer is visible in the labels.
+## Try it
+
+Open **Grafana Explore** below and inspect the shop's live metrics to answer the four questions.
+
+### What to look for
+
+Every answer is directly observable in the label drop-downs (Builder mode) or in a `count by (...)` table (Code mode) — verify each one against the live data rather than guessing.

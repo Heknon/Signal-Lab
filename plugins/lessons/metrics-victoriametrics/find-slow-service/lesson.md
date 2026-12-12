@@ -53,34 +53,49 @@ quiz:
       explanation: "Latency adds up along the call chain: storefront → checkout → inventory. `http_client_request_duration_seconds` with `server_address=\"inventory\"` on checkout shows exactly that wait."
       hint: "Compare checkout's client metric (`http_client_request_duration_seconds_bucket{service_name=\"checkout\"}`) by `server_address`."
 hints:
-  - "The **Signal Shop · overview** dashboard has p50/p95 latency per service. Start there."
-  - "A slow service makes everything that calls it slow. Follow the calls down until you reach a service whose own latency went up."
+  - 'Start on the **Signal Shop · overview** dashboard (or your own dashboard) and look at p95 server latency per service — notice how multiple services spiked together.'
+  - 'A slow downstream service drags up every caller above it. Use `http_client_request_duration_seconds_bucket` grouped by `server_address` to see which dependency callers are waiting on.'
+  - 'Once you isolate the culprit, add `http_route` to `sum by (le, http_route)` on its server bucket metric to see whether one route or the whole service is affected.'
 ---
 
-Someone reports that the shop "feels slow". Your job: find out which service
-is actually responsible.
+Someone pings the channel: *"the shop feels slow."* You open the latency dashboard and three different services are all spiking at once. Page all three teams and you've just created noise.
 
-The fault is already injected. Open the **Signal Shop · overview**
-dashboard (under **Dashboards → Signal Lab**), or your own from the previous
-lesson, and narrow it down.
+In a microservice call graph, **upstream callers inherit downstream latency**. A caller's server latency (`http_server_request_duration_seconds`) measures total wall-clock time to answer a request — including every millisecond spent waiting on downstream services:
 
-## A method that works
+```text
+storefront ──▶ checkout ──▶ inventory   (leaf: calls no HTTP services)
+     │              └─────▶ payments    (leaf: calls no HTTP services)
+     └────────────────────▶ inventory
+```
 
-1. **Start wide.** Latency per service. More than one line went up? Expected:
-   a slow service slows down everyone who calls it.
-2. **Follow the calls.** storefront calls checkout and inventory; checkout
-   calls inventory and payments. A caller's latency includes its callees'.
-3. **Find the one that's slow on its own.** The client metric
-   `http_client_request_duration_seconds` shows how long each caller waited
-   for each `server_address`. The service everyone is waiting for is your
-   culprit.
-4. **Zoom in.** Which routes? How slow? Check the buckets.
+Your job is to separate the **source** of the slowdown from the **victims** waiting on it. The fault is already active in the lab — give it a minute to appear in the graphs.
+
+## A 4-step triage method
+
+1. **Start wide.** Open **Signal Shop · overview** (under **Dashboards → Signal Lab**) or your own dashboard from the previous lesson and look at p95 server latency per `service_name`. Expect more than one line to climb.
+2. **Follow the client wait.** In **Grafana Explore**, query outgoing client latency grouped by `server_address` for an affected caller:
+   ```promql
+   histogram_quantile(0.95, sum by (le, server_address) (rate(http_client_request_duration_seconds_bucket{service_name="checkout"}[2m])))
+   ```
+   Whichever `server_address` jumped is the dependency slowing that caller down.
+3. **Confirm the culprit is slow on its own.** Walk down the call tree until you reach a service whose own server latency spiked without waiting on any slow downstream HTTP call.
+4. **Check the blast radius by route.** Add `http_route` to `sum by (le, http_route)` on the culprit's server histogram. One slow route points to a specific endpoint or query; *every* route slowing down equally points to a service-wide bottleneck (CPU, GC, lock contention, or here, an injected delay).
+
+### Common traps
+
+- **Blaming the entry point.** `storefront` is almost always the slowest service in raw milliseconds because it sits at the top of the call chain and absorbs every downstream hop. Highest absolute latency ≠ root cause.
+- **Trusting a `[5m]` window during a fresh incident.** A 5-minute `rate()` window blends pre-fault fast requests with post-fault slow requests for five full minutes, making the spike look smaller than it is.
 
 > [!TIP]
-> Shorten the rate window (`[1m]` or `[2m]`) or zoom Grafana to the last
-> 5 minutes to see the change sooner. A `[5m]` window takes five minutes to
-> fully catch up.
+> Drop your rate window to `[1m]` or `[2m]` and zoom Grafana to **Last 5 minutes** so the new latency shows up sharply without waiting on stale history.
 
 > [!NOTE]
-> When you finish, use **Clear faults** in the Scenario drawer (or start
-> another lesson) to make the shop fast again.
+> When you finish, click **Clear faults** in the Scenario drawer (or switch to another lesson) to return the shop to normal speed.
+
+## Try it
+
+Use **Signal Shop · overview** and **Grafana Explore** to pinpoint the culprit, measure its p95 bucket, check its routes, and trace how the slowdown reaches `storefront`.
+
+### What to look for
+
+Compare each service's server p95 against its outgoing client p95 by `server_address`. The service that everyone is waiting on — and that isn't waiting on anyone else — is your root cause.

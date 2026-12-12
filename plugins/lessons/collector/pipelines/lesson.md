@@ -48,32 +48,61 @@ quiz:
       answer: merge
       explanation: Each plugin ships `collector.yaml`. Maps merge across `--config` files, and new pipeline names don't collide, so plugins never edit each other.
 ---
+The **OpenTelemetry Collector** is a vendor-neutral telemetry pipeline that sits between your services and your observability backends. Without it, every service has to know where to send data, how to batch it, what to redact, and how to sample it—and changing any of those means redeploying dozens of apps.
 
-The **Collector** is a vendor-neutral pipeline for telemetry. Its config has
-four kinds of components, wired together under `service.pipelines`:
+With a Collector in the middle, apps speak plain OTLP to one local endpoint, and you control routing, filtering, redaction, and sampling in one YAML file.
 
-| Component | Job | Examples |
+## The four building blocks
+
+Every Collector config declares components at the top level, then wires them together under `service.pipelines`:
+
+| Component | Role | Examples |
 |---|---|---|
-| **Receivers** | get data in | `otlp`, `prometheus`, `filelog`, `hostmetrics` |
-| **Processors** | change it in flight | `batch`, `memory_limiter`, `filter`, `attributes`, `transform`, `tail_sampling` |
-| **Exporters** | send it out | `otlp`, `otlphttp`, `debug`, `prometheusremotewrite` |
-| **Connectors** | link pipelines: an exporter of one, a receiver of another | `spanmetrics`, `routing`, `count` |
+| **Receivers** | Ingest data into the Collector | `otlp`, `prometheus`, `filelog`, `hostmetrics` |
+| **Processors** | Transform, filter, batch, or sample in flight | `memory_limiter`, `filter`, `attributes`, `transform`, `tail_sampling`, `batch` |
+| **Exporters** | Send data out to a backend or another Collector | `otlp`, `otlphttp`, `debug`, `prometheusremotewrite` |
+| **Connectors** | Bridge two pipelines (exporter of one, receiver of another) | `spanmetrics`, `routing`, `count` |
 
-A pipeline is per **signal**: `traces/...`, `metrics/...`, `logs/...`.
+Pipelines are isolated per **signal** (`traces`, `metrics`, `logs`), and you can run multiple pipelines for the same signal by adding a `/suffix`:
+
+```text
+                    ┌─▶ [memory_limiter → batch] ─▶ otlp/jaeger    (traces/jaeger)
+otlp (receiver) ────┤
+                    └─▶ [memory_limiter → filter → batch] ─▶ otlphttp/lab  (traces/lab)
+```
+
+One receiver can feed many pipelines at once—that is how a Collector fans the same telemetry out to multiple backends without duplicating ingestion.
+
+## Processor order matters
+
+Processors execute **strictly in the order listed** in `service.pipelines`:
 
 ```yaml
 service:
   pipelines:
     traces/jaeger:
       receivers: [otlp]
-      processors: [memory_limiter, batch]
+      processors: [memory_limiter, filter/healthz, batch]
       exporters: [otlp/jaeger]
 ```
 
-The lab's real config is on the **Stack** page: every pipeline drawn as
-receiver → processors → exporters, plus the raw YAML files. Open it in
-another tab and use it to answer the questions.
+- **`memory_limiter` goes first** so it sees incoming data before anything buffers it and can apply back-pressure before the Collector OOM-kills.
+- **Filtering, redaction, and sampling go in the middle** so dropped data is never batched or exported.
+- **`batch` goes last** so surviving items are packed into efficient network payloads right before export.
+
+> [!WARNING]
+> Declaring a component under `processors:`, `receivers:`, or `exporters:` does nothing on its own. A component is only active if it is referenced in at least one pipeline under `service.pipelines`.
+
+## Composing configs cleanly
+
+The Collector accepts multiple `--config` flags and merges their top-level maps. If you name components with a `/suffix` (like `otlp/jaeger` or `batch/lab`) and give each backend its own named pipeline (`traces/jaeger`), you can add or remove backends by dropping in a config file without editing a shared base file.
 
 > [!TIP]
-> `name/suffix` (like `otlp/jaeger` or `batch/lab`) creates a second instance
-> of the same component type with different settings.
+> The `type/name` syntax (such as `otlphttp/lab` vs `otlphttp/prod`) creates independent instances of the same component type with different settings.
+
+## Try it
+
+Open the **Stack** page in another tab to inspect this lab's live Collector configuration.
+
+**What to look for:** trace the pipeline diagrams from receiver through processors to exporters, then check the raw merged YAML files underneath to see how plugins plug into the Collector. Use what you find to answer the questions below.
+

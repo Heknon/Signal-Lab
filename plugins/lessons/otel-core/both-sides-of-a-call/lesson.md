@@ -26,56 +26,63 @@ checks:
     title: "`fx-rates` stays an external dependency"
     edge: {from: price-fetcher, to: fx-rates, external: true}
 hints:
-  - "Client side: `propagate.inject(headers)` inside the `GET` span adds a `traceparent` header."
-  - "Server side: `ctx = propagate.extract(headers)`, then `api_tracer.start_as_current_span(..., context=ctx, kind=SpanKind.SERVER)`."
-  - "Use `api_tracer`, not `tracer`: a span's service comes from the provider that made it."
+  - "Two halves must connect: the client writes its active context into `headers`, and the server reads it back before starting its `SERVER` span."
+  - "In `http_get` (TODO 1), call `propagate.inject(headers)` inside the `GET` span. In `price_api` (TODO 2), call `ctx = propagate.extract(headers)` and pass `context=ctx, kind=SpanKind.SERVER`."
+  - "Use `api_tracer` (not `tracer`) inside `price_api`: `with api_tracer.start_as_current_span(\"GET /v1/quotes\", context=ctx, kind=SpanKind.SERVER):`."
 ---
 
-So far `price-api` is a dashed box: you know it exists only because your
-client spans say so. In this lesson it becomes a service in its own right,
-with its own spans, and the arrow turns solid.
+So far, `price-api` has been a dashed box on the map—an uninstrumented dependency inferred only from your `CLIENT` spans. You can see how long `price-fetcher` waited, but nothing about what happened inside `price-api`.
 
-Two things make a callee show up as a real service:
+To turn a dashed guess into a **solid** service-to-service edge, two things must happen:
 
-1. **Its spans come from its own provider.** A span's service is the
-   `service.name` on the resource of the `TracerProvider` that created it, not
-   the tracer's name or the span's kind. A server span made with `tracer`
-   would belong to `price-fetcher`, and a service calling itself isn't a
-   dependency. The starter already creates `api_provider` for `price-api`;
-   in production the API is another process and gets this from
-   `OTEL_SERVICE_NAME`.
-2. **The trace crosses the call.** The client writes its context into the
-   request headers, and the server reads it back. Without that, the server
-   starts a new trace and nothing connects its span to your client span.
+```text
+price-fetcher (tracer)                          price-api (api_tracer)
+|========== GET (CLIENT) ==========|
+   └─ propagate.inject(headers) ───(traceparent)──▶ ctx = propagate.extract(headers)
+                                                    |==== GET /v1/quotes (SERVER) ====|
+```
+
+1. **The callee emits spans from its own `TracerProvider`.** A span's service identity comes from the `service.name` on its `TracerProvider`'s `Resource`—not from the tracer's name (`get_tracer(...)`) and not from `SpanKind.SERVER`. In production, `price-api` is a separate process configured with `OTEL_SERVICE_NAME=price-api`. Here, `starter.py` simulates that with `api_provider` / `api_tracer` and resets the active context inside `fake_network()` so the two sides share nothing except `headers`.
+2. **Trace context crosses the call.** The client calls `propagate.inject(headers)` while its `CLIENT` span is current, writing a `traceparent` header. The server calls `propagate.extract(headers)` to recover that parent context and passes `context=ctx` when starting its `SERVER` span.
+
+Here is the same two-sided pattern for a `checkout` service calling an `inventory` service's `/v1/stock` endpoint:
 
 ```python
-# caller, inside its client span
-headers = {}
-propagate.inject(headers)          # {"traceparent": "00-<trace id>-<span id>-01"}
+# Client side (inside checkout's CLIENT span)
+req_headers: dict[str, str] = {}
+propagate.inject(req_headers)
+send_request(url, req_headers)
 
-# callee
-ctx = propagate.extract(headers)
-with api_tracer.start_as_current_span("GET /v1/quotes", context=ctx, kind=SpanKind.SERVER):
+# Server side (inside inventory's handler, using inventory_tracer)
+ctx = propagate.extract(req_headers)
+with inventory_tracer.start_as_current_span(
+    "GET /v1/stock", context=ctx, kind=SpanKind.SERVER
+) as span:
+    span.set_attribute("http.request.method", "GET")
+    span.set_attribute("http.route", "/v1/stock")
     ...
 ```
 
-A map pairs the two: a `client` span in one service with a `server` span,
-in another service, whose parent it is. That pair is the solid arrow, and
-the gap between their durations is the time spent between the services.
+When a backend sees a `CLIENT` span in service A that is the parent of a `SERVER` span in service B, it draws a **solid** arrow from A to B—and the difference between their durations reveals the network/queue overhead between them. Keep `peer.service` on the client span; now that `price-api` names itself, the server's `service.name` takes precedence and both agree.
 
-`peer.service` can stay on the client span. Now that `price-api` names
-itself, the map uses the server side, and the two names agree.
+### Common traps
+
+- **Using `tracer` instead of `api_tracer` in `price_api`.** That stamps the `SERVER` span with `service.name = price-fetcher`, making the service appear to call itself rather than `price-api`.
+- **Calling `propagate.inject(headers)` outside the `CLIENT` span.** Injecting before `GET` starts encodes the wrong parent (`refresh prices`), breaking the `CLIENT → SERVER` pairing.
+- **Extracting `ctx` but forgetting `context=ctx`.** Without passing `context=ctx` to `start_as_current_span(...)`, `price_api` ignores the header and starts a brand-new root trace.
+
+> [!TIP]
+> Notice how `fake_network()` temporarily attaches an empty `Context()`. That mirrors real distributed systems: a remote process never inherits your in-memory `contextvars`.
 
 ## Try it
 
-1. Run the starter: the map has a dashed `price-api`.
-2. **TODO 1:** inject the trace context in `http_get`.
-3. **TODO 2:** wrap the work in `price_api` in a `server` span from
-   `api_tracer`, continuing the extracted context.
-4. Run again: `price-fetcher → price-api` is solid, and each `GET` in Traces
-   has a `GET /v1/quotes` from `price-api` inside it. `fx-rates` stays dashed:
-   it's a third party.
-5. Now break it on purpose: comment out `propagate.inject(headers)` and run.
-   `price-api` still has spans, but each one starts its own trace, so the map
-   can't pair them with your calls. That broken trace is what the next module,
-   context propagation, is about.
+1. Run `starter.py` first and check the **Map** tab: `price-api` is dashed.
+2. **TODO 1** (`http_get`): inject the current trace context into `headers`.
+3. **TODO 2** (`price_api`): extract the context from `headers` and wrap the handler in a `SpanKind.SERVER` span from `api_tracer`.
+4. Press **Run** (`⌘ Enter`).
+
+### What to look for
+
+- **Map tab**: `price-fetcher → price-api` is now a **solid** arrow (`2×`), while `fx-rates` stays dashed (it remains an uninstrumented third party).
+- **Traces tab**: One trace spans both services, with a `price-api` `SERVER` span nested neatly inside each `GET` `CLIENT` span—and a visible ~5 ms gap from `fake_network`.
+- **Break it on purpose**: Comment out `propagate.inject(headers)` and run again. `price-api` still emits spans, but in separate disconnected traces—the exact failure mode the next lesson unpacks over real HTTP.

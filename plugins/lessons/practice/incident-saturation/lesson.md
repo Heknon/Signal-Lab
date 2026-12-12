@@ -27,16 +27,16 @@ incident:
       inventory:
         pool_size: 1
 hints:
-- Errors are flat, so look at latency per service. Which one got slow first?
-- Upstream services are slow because they wait on something. Follow the call graph down.
-- Search metric names for `db_client`.
+- "Error rates are flat, so compare p95/p99 latency per `service_name` to see which services slowed down."
+- "Upstream services slow down when they block waiting on a downstream dependency. Trace the call graph down to the deepest service whose own latency spiked."
+- "On that bottleneck service, browse metric names in Explore for resource or client queueing—especially `db_client_*` metrics."
 quiz:
   questions:
   - id: start
     kind: time
     prompt: When did the problem start? (to the minute)
     tolerance_s: 60
-    hint: Look for where the line first leaves its usual band, and use a 1m rate window to see it sharply.
+    hint: "Plot request rate or p95 latency with a `1m` rate window (or inspect the saturation gauge directly) to spot the exact minute it breaks away from baseline."
   - id: cause
     prompt: Which service is the root cause, not just where the symptom shows?
     options:
@@ -49,8 +49,8 @@ quiz:
     - id: payments
       label: '`payments`'
     answer: inventory
-    explanation: 'Right: symptoms show up upstream, but the cause is here.'
-    hint: Follow the call graph down from where the symptom appears.
+    explanation: "`storefront` and `checkout` only look slow because they wait synchronously on `inventory`. Tracing latency down the call graph isolates `inventory` as the actual bottleneck."
+    hint: "Follow the call graph down from the edge: which leaf service actually holds the resource that is queueing requests?"
   - id: mechanism
     prompt: What is happening?
     options:
@@ -63,7 +63,7 @@ quiz:
     - id: network
       label: Network latency between services rose
     answer: pool
-    explanation: Connections are all in use and requests wait for one. Saturation shows up as latency, not errors. That's the S in USE.
+    explanation: "Under the higher traffic load, `inventory`'s database connection pool (shrunk to 1 connection) saturated completely. Incoming requests queued up waiting for a free connection instead of failing, driving latency up across every upstream caller while 5xx stayed near zero. On-call takeaway: saturation shows up as queueing latency long before errors—pair RED dashboards with USE queue-depth metrics."
   - id: evidence
     kind: query
     backend: victoriametrics
@@ -76,7 +76,7 @@ quiz:
         gt: 2
     hint: Look for a `db_client_connection_*` metric about pending requests.
     placeholder: db_client_connection_pending_requests
-    explanation: That's the evidence. Put it in the incident write-up.
+    explanation: "`db_client_connection_pending_requests` is a direct saturation gauge: any sustained value above 0 means requests are waiting in line for a database connection. Including it in the write-up separates root cause (pool exhaustion) from symptom (high HTTP latency)."
     mistakes:
     - pattern: \bcount\s*\(
       message: '`count()` counts series, not waiting requests: it is 1 on a healthy shop too.'
@@ -88,23 +88,28 @@ quiz:
       message: That window reaches back before this incident. Look at the last few minutes.
 ---
 
-**#marketing, 11:05**: *"Newsletter went out at 11:00, traffic is up."* **#support, 11:09**: *"Site feels slow."* Error-rate alerts are quiet.
+**#marketing, 11:05**: *"Newsletter went out at 11:00, traffic is up."*
+**#support, 11:09**: *"Site feels slow."*
 
-## Your job
+Error-rate alerts are completely quiet. Nothing is returning 5xx, yet customers are feeling a clear slowdown across the shop.
 
-Find out what's wrong using **metrics only**: Grafana dashboards, Explore
-and MetricsQL. Traces and logs are off-limits for this one; in real
-incidents they're often missing, sampled away, or too slow to search.
+## Your mission
 
-1. Press **Start incident**. The shop runs normally for a while, then
-   something changes. The incident runs for 15 minutes.
-2. Find **when** it started, **where** the cause is, and **what** is
-   happening.
-3. Prove it with a query.
+Investigate this incident using **metrics only** (Grafana dashboards, Explore, and MetricsQL). Logs and traces are off-limits.
 
-Hints are below if you get stuck. Each one narrows the search, so try
-without them first.
+1. Press **Start incident**. The shop starts at normal traffic, then conditions change partway through the 15-minute window.
+2. Find **when** the slowdown started (to the minute), **which service** is the bottleneck, and **what resource** is saturating.
+3. Write a MetricsQL query that proves the bottleneck directly.
+
+## How to investigate "slow, zero errors" under load
+
+When traffic climbs and latency follows with zero errors, RED metrics only tell you *where* the pain is—not *why*. You need to bridge from **RED** (Rate, Errors, Duration) to **USE** (Utilization, Saturation, Errors):
+
+- **Confirm the load shift and map latency:** plot request rate and p95/p99 latency per `service_name`. Verify that errors are flat, and note which services slow down together.
+- **Walk down the call graph:** a slow leaf service makes every synchronous caller look slow too. Don't stop at the edge—find the deepest service whose own latency jumped.
+- **Hunt for saturation (queues):** once you identify the bottleneck service, switch to Grafana Explore's metric browser and inspect its resource metrics (CPU, memory, threads, client connection pools). Look for a gauge that tracks **waiting/pending work**—queues are the cleanest signature of saturation.
+- **Pinpoint onset time:** use a **`[1m]` rate window** on latency or traffic, or read the saturation gauge directly, to nail the exact minute things crossed the knee of the curve.
 
 > [!TIP]
-> Start broad (request rate, errors, latency per service), then narrow. Ask
-> "what changed?" before "what's broken?".
+> Be careful with metric types: request counts are counters (use `rate()`), while queue depths and pool usage are **gauges** (read their value directly—never wrap a gauge in `rate()`). Try investigating before opening the hints below.
+

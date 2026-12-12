@@ -33,61 +33,63 @@ checks:
   hint: 'Select the single bucket with `le="0.25"` in the numerator, and sum over all routes on both sides so you get one
     number.', success: 'A number between 0 and 1: the fraction of requests that were fast enough. Compare it with an SLO of
     0.95.'}
-hints: ['Buckets are cumulative: `le="0.25"` already counts every request that took 250 ms or less.', 'Both sides need `sum(...)`
-    with no `by`, so the result is one series.', 'Answer: `sum(rate(http_server_request_duration_seconds_bucket{service_name="storefront",
-    le="0.25"}[5m])) / sum(rate(http_server_request_duration_seconds_count{service_name="storefront"}[5m]))`']
+hints:
+  - "The starter sums *every* `le` bucket in the numerator, which double-counts every request across higher buckets and yields a number way above 1."
+  - "Prometheus/OTel histogram buckets are cumulative: filtering the numerator to `le=\"0.25\"` already gives all requests that completed in 250 ms or less."
+  - "Keep `service_name=\"storefront\"` and `[5m]` on both sides, and wrap both numerator (`_bucket` with `le=\"0.25\"`) and denominator (`_count`) in `sum(...)` without `by (...)` so the query returns one row."
 ---
 
-A dashboard full of graphs doesn't tell you whether the service is doing
-its job. A **service level indicator** (SLI) does, as one number:
+Saying "the storefront should be fast and reliable" is useless when product wants to ship a risky migration and SRE wants a freeze. Without a shared number, reliability debates turn into politics—and teams that chase "100% uptime" end up paralyzed, spending massive engineering effort to beat the reliability of their users' own Wi-Fi.
+
+**SLIs** (Service Level Indicators) and **SLOs** (Service Level Objectives) turn reliability into a concrete contract:
 
 ```text
-SLI = good events / valid events          # between 0 and 1
+  SLI (what actually happened)  =  good events / valid events          (0.0 to 1.0)
+  SLO (the target over a window) =  e.g., SLI >= 0.99 over 30 days
+  Error budget (room to ship)    =  1 - SLO  (= 1% of events may be bad)
 ```
 
-A **service level objective** (SLO) is the target for it over a window:
-*99% of storefront requests succeed, measured over 30 days*.
+Writing an SLI as a **ratio of good events to valid events** scales cleanly from 5 req/s to 500,000 req/s and feeds straight into error-budget math in the next lesson.
 
-Writing it as a ratio of events, rather than as "p95 under 250 ms" or
-"error rate under 1%", has two advantages. It means the same thing at any
-traffic level, and it turns directly into an error budget, which the next
-lesson uses.
+## What different "nines" actually buy you (30-day window)
 
-## Availability
+| SLO target | Error budget | Allowed 100% downtime / 30 days | Typical cost |
+| --- | --- | --- | --- |
+| **99%** ("two nines") | 1% | **7.2 hours** | Single-region, standard deploys |
+| **99.9%** ("three nines") | 0.1% | **43.2 minutes** | Automated failover, fast rollbacks |
+| **99.99%** ("four nines") | 0.01% | **4.32 minutes** | Multi-region active-active, heavy ops |
 
-A request is good if it didn't fail because of the server:
+Every extra nine is roughly an order of magnitude more expensive. Set the target to the lowest level that keeps users happy—never 100%.
 
-```promql
-  sum(rate(http_server_request_duration_seconds_count{service_name="storefront", http_response_status_code!~"5.."}[5m]))
-/
-  sum(rate(http_server_request_duration_seconds_count{service_name="storefront"}[5m]))
+## Turning metrics into SLIs
+
+**Availability SLI** counts non-5xx responses as good (4xx means the client sent a bad request, not that the server failed—document that choice in the SLO):
+
+```metricsql
+# Parallel example: availability SLI for `checkout`
+sum(rate(http_server_request_duration_seconds_count{service_name="checkout", http_response_status_code!~"5.."}[5m]))
+  /
+sum(rate(http_server_request_duration_seconds_count{service_name="checkout"}[5m]))
 ```
 
-4xx responses count as good: the server did its job, the request was
-wrong. That's a decision, and it belongs in the SLO's written definition.
+**Latency SLI** counts requests that finished within a chosen threshold as good. Because Prometheus/OpenTelemetry histogram buckets are **cumulative**, a single `le` bucket already counts every request at or below that latency. For a 500 ms threshold on `checkout`:
 
-## Latency
+```metricsql
+# Parallel example: 500 ms latency SLI for `checkout`
+sum(rate(http_server_request_duration_seconds_bucket{service_name="checkout", le="0.5"}[5m]))
+  /
+sum(rate(http_server_request_duration_seconds_count{service_name="checkout"}[5m]))
+```
 
-A request is good if it was **fast enough**. Pick a threshold that matches a
-bucket boundary, because the histogram can only count requests at its
-boundaries. The default HTTP buckets include 250 ms (`le="0.25"`), and
-buckets are cumulative, so that one bucket's rate is the rate of requests
-that took 250 ms or less.
+> [!WARNING]
+> **Why `p95 < 250 ms` is NOT an SLI:** Percentiles cannot be summed or averaged across time windows (the average of daily p95s is not the monthly p95), so you cannot compute a 30-day error budget from them. By contrast, "95% of requests under 250 ms" counts good events—you can sum good and valid events over any window.
 
 > [!TIP]
-> "95% of requests under 250 ms" and "p95 under 250 ms" sound alike, but only
-> the first is an SLI. It counts good events, so it can be summed over 30
-> days and turned into a budget. A percentile can't be averaged over time.
-
-## Choosing targets
-
-- Start from what users notice, not from what the system does today.
-- Don't aim for 100%. Every extra nine costs much more than the last, and
-  the users' own networks and devices aren't that reliable anyway.
-- 99% over 30 days allows 7.2 hours of complete outage. 99.9% allows 43
-  minutes.
+> Pick a latency threshold that matches an existing histogram bucket boundary (`le="0.25"`, `le="0.5"`, `le="1"`). Histograms only count exact crossings at their configured `le` boundaries.
 
 ## Try it
 
-Write the **latency SLI** for the storefront: the share of requests over
-the last 5 minutes that took at most 250 ms.
+The starter query attempts to compute the **250 ms latency SLI** for `storefront` over the last 5 minutes, but it sums across *all* histogram buckets—producing a ratio far greater than 1. Fix the selector so it counts only requests taking 250 ms or less (`le="0.25"`).
+
+**What to look for:** One single row whose value sits between `0` and `1` (the fraction of `storefront` requests answered within 250 ms), ready to compare against a target like `0.95`.
+

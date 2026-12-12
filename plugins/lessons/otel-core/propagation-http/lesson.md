@@ -18,42 +18,58 @@ checks:
     services: {min: 2}
     includes_services: [storefront]
 hints:
-  - "`from opentelemetry import propagate`, then `propagate.inject(headers)` inside the client span."
-  - "Pass the filled `headers` dict to `urllib.request.Request(url, headers=headers)`."
+  - "Run `starter.py` and check `sent headers` in the output—only `accept` is sent, so `storefront` has no idea a trace is already active."
+  - "Inside the `GET` `CLIENT` span, call `propagate.inject(headers)` before `urllib.request.urlopen(...)` runs."
+  - "Add `propagate.inject(headers)` right after `headers = {\"accept\": \"application/json\"}` (`propagate` is already imported)."
 ---
 
-A trace id lives in memory, in the current **context**. When your code calls
-another service, that context has to travel *with the request*, or the
-other side starts a brand-new trace and the story falls apart.
+A span's `trace_id` and `span_id` live in local process memory (`contextvars`). The instant your service sends an HTTP request over a socket to another process, that in-memory context stays behind. Unless the outgoing request carries it in HTTP headers, the receiving service starts a brand-new root trace—splitting one user request into disconnected islands.
 
-OpenTelemetry uses the W3C **Trace Context** standard, an HTTP header:
+OpenTelemetry standardizes this header with **W3C Trace Context** (`traceparent`):
 
 ```text
 traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01
-             ver  trace-id (16 bytes)              parent span id   flags (sampled)
+             │  │                                │                │
+             │  │                                │                └─ trace-flags (01 = sampled)
+             │  │                                └─ parent-id (8-byte hex span_id)
+             │  └─ trace-id (16-byte hex, shared across all services)
+             └─ version (always 00)
 ```
 
-Instrumented clients like `requests` add this header automatically. Python's
-built-in `urllib` isn't instrumented here, which makes it a good way to see
-the mechanism. A **propagator** writes the current context into any
-dict-like **carrier**:
+### Carriers and propagators
+
+Auto-instrumented clients like `requests` and `httpx` inject `traceparent` behind the scenes. Python's standard-library `urllib` is **not** auto-instrumented here, which lets you wire up the mechanism directly.
+
+OpenTelemetry's `propagate.inject(carrier)` takes any mutable dict-like **carrier** (such as your outgoing HTTP headers) and writes the active span's context into it. On the receiving side, the server's framework instrumentation calls `propagate.extract(request.headers)` and parents its `SERVER` span to yours.
+
+Here is how a service using Python's `http.client` propagates context to an instrumented billing API:
 
 ```python
 from opentelemetry import propagate
+from opentelemetry.trace import SpanKind
 
-headers = {}
-propagate.inject(headers)   # → {"traceparent": "00-…-…-01"}
+with tracer.start_as_current_span("POST", kind=SpanKind.CLIENT) as span:
+    req_headers = {"content-type": "application/json"}
+    propagate.inject(req_headers)  # adds "traceparent": "00-<trace>-<span>-01"
+    conn.request("POST", "/v1/charge", body=payload, headers=req_headers)
 ```
 
-On the receiving side, the server's instrumentation calls
-`propagate.extract(request.headers)` and parents its span to yours.
+### Common traps
+
+- **Calling `propagate.inject(headers)` *before* entering the `CLIENT` span.** With no active span in context, `inject()` writes nothing and the remote service still starts a disconnected trace.
+- **Injecting into one dict and passing a different dict to the HTTP request.** Make sure the exact `headers` dict you pass to `propagate.inject()` is the one sent over the wire.
+- **Mismatched propagator formats across services.** If a legacy service only speaks Zipkin `b3` or Jaeger headers while your service sends W3C `traceparent`, traces break at that hop.
+
+> [!NOTE]
+> The active propagator format is controlled by `OTEL_PROPAGATORS` (default: `tracecontext,baggage`). Check the **Environment** tab to see what this lab uses.
 
 ## Try it
 
-Run the starter first. You'll get **two traces**: yours, and one started by
-`storefront`. Then inject the context into the request headers and run again:
-one trace, two services.
+1. Run `starter.py` untouched first. Look at the console output (`sent headers` has no `traceparent`) and the **Traces** tab: you get **two separate traces**—one for `price-checker` and an unrelated one starting at `storefront`.
+2. Add `propagate.inject(headers)` inside the `GET` client span before `urllib.request.urlopen(...)` executes, then press **Run** (`⌘ Enter`).
 
-> [!NOTE]
-> Which headers are used is configurable with `OTEL_PROPAGATORS`. The default
-> is `tracecontext,baggage`; `b3` and Jaeger formats exist for older systems.
+### What to look for
+
+- **Console output**: `sent headers` now contains `'traceparent': '00-...-...-01'`.
+- **Traces tab**: The two disconnected traces merge into **one** distributed trace spanning `price-checker` → `storefront` → `inventory`, with `storefront`'s `SERVER` span nested directly under your `GET` `CLIENT` span.
+- **Map tab**: A solid edge connects `price-checker` directly into `storefront` and onward to `inventory`.

@@ -42,52 +42,64 @@ checks:
   hint: Rate needs `rate(...[5m])`; errors are 5xx divided by all requests; duration is `histogram_quantile(0.95, ...)` over
     `_bucket`, not the average.
   success: 'That''s checkout''s RED: a few requests per second, a couple of percent failing, and a p95 of a couple of hundred milliseconds (checkout waits for inventory and payments).'
-hints: ['Rate: the raw `_count` is a counter since start-up. Wrap it in `rate(...[5m])`.', 'Errors: divide the 5xx rate by
-    the rate of all requests, so it''s a ratio between 0 and 1.', 'Duration: replace the average with `histogram_quantile(0.95,
-    sum by (le) (rate(http_server_request_duration_seconds_bucket{service_name="checkout"}[5m])))`.']
+hints:
+  - "For `rate`: a raw `_count` series is a monotonically increasing total since pod start. Wrap it in `rate(...[5m])` inside `sum(...)`."
+  - "For `errors`: a raw error rate moves up and down with traffic volume. Divide the 5xx `rate(...[5m])` by the total request `rate(...[5m])` (all status codes, not just 2xx) to get a 0–1 ratio."
+  - "For `duration_p95`: replace `_sum / _count` (the average) with `histogram_quantile(0.95, ...)` over `sum by (le) (rate(..._bucket[5m]))`."
 ---
 
-For any service that handles requests, three numbers tell you most of what
-matters to its users. Tom Wilkie named them the **RED method**:
+When an incident starts, opening a 40-panel dashboard full of JVM heap graphs and goroutine counts slows you down. Your callers don't care about internal thread pools—they care whether their requests are arriving, succeeding, and finishing fast.
 
-| | Question | From the HTTP server histogram |
+Tom Wilkie distilled that outside-in perspective into the **RED method** for any request-driven service: **Rate**, **Errors**, and **Duration**. Best of all, you get all three from a single auto-instrumented HTTP histogram (`http.server.request.duration`), which means one standard dashboard works across every service in your fleet.
+
+## One histogram, all three RED signals
+
+```text
+http_server_request_duration_seconds (histogram)
+  ├── _count ──> sum(rate(...[5m]))                              ──> RATE (req/s)
+  ├── _count ──> sum(rate(...5xx...[5m])) / sum(rate(...[5m]))   ──> ERRORS (0..1 ratio)
+  └── _bucket ─> histogram_quantile(0.95, sum by (le) (rate(...))) ─> DURATION (p95 seconds)
+```
+
+| Signal | What it tells you | Failure mode it catches first |
 | --- | --- | --- |
-| **Rate** | How much traffic? | `rate(…_count[5m])` |
-| **Errors** | How much of it fails? | 5xx rate ÷ total rate |
-| **Duration** | How long does it take? | `histogram_quantile` over `rate(…_bucket[5m])` |
+| **Rate** | Requests per second arriving | Upstream outage, DNS/routing drop, retry storm |
+| **Errors** | Share of requests returning 5xx | Bad deploy, broken downstream dependency |
+| **Duration** | Tail latency (p95 / p99) | Slow queries, lock contention, resource saturation |
 
-All three come from one instrument the Signal Shop already has,
-`http.server.request.duration`, which HTTP auto-instrumentation records for
-every request. That's typical: RED needs no custom code, so it's the same
-for every service, and one dashboard template covers them all.
+## Why averages lie about duration
 
-## Why these three
+Never use `_sum / _count` (the mean) for service latency. Suppose 95 requests finish in **20 ms** and 5 requests stall for **3,000 ms**:
 
-They describe the service **as its callers see it**. A caller doesn't care
-about the CPU or the pool size; it cares whether its request was answered,
-correctly, quickly. Each one also catches a different failure:
+- **Average:** `(95 × 20 + 5 × 3000) / 100 = 169 ms` — looks completely fine, and represents *zero* real users.
+- **p95:** jumps straight toward **3,000 ms**, immediately surfacing the 1-in-20 users staring at a spinner.
 
-- Rate drops when upstream breaks or traffic is being routed elsewhere.
-- Errors rise when a dependency fails or a deploy is bad.
-- Duration rises when something is saturated or slow.
+Here is how the three expressions look for a different service (`payments`):
 
-Use **percentiles** for duration, not the average. An average hides the
-slow tail: 95 fast requests and 5 that take 3 s average out to a number
-that looks fine and that no real request experienced.
+```metricsql
+# Parallel example for `payments`
+rate:   sum(rate(http_server_request_duration_seconds_count{service_name="payments"}[5m]))
+errors: sum(rate(http_server_request_duration_seconds_count{service_name="payments", http_response_status_code=~"5.."}[5m]))
+        / sum(rate(http_server_request_duration_seconds_count{service_name="payments"}[5m]))
+p95:    histogram_quantile(0.95, sum by (le) (rate(http_server_request_duration_seconds_bucket{service_name="payments"}[5m])))
+```
+
+> [!WARNING]
+> **Three classic MetricsQL traps:**
+> 1. **Dividing errors by 2xx instead of all requests.** Error ratio is `5xx / total` (`errors / (errors + successes)`), never `5xx / 2xx`.
+> 2. **Aggregating after `histogram_quantile`.** You cannot `avg()` or `max()` percentiles across pods. Always `sum by (le)` on the `_bucket` rates *first*, then call `histogram_quantile`.
+> 3. **Using raw `_count` without `rate()`.** A raw counter only tells you total requests since the container last restarted.
 
 > [!TIP]
-> RED is for request-driven services. For resources such as CPU, disks,
-> pools and queues, the USE method in the next lesson fits better.
+> RED is for **request-driven services** (APIs, RPC servers, gateways). For underlying **resources** (CPU, disks, connection pools, queues), use the **USE method** in the next lesson.
 
 ## Try it
 
-The editor holds one query that returns three rows, one per signal, using
-`label_set` to name each and `union` to combine them. Each part has a
-mistake:
+The editor starts with a single `union(...)` query that uses `label_set` to return three rows—`rate`, `errors`, and `duration_p95`—for `checkout`. Each row has one intentional bug:
 
-1. `rate` reads the raw counter, which only says how many requests there
-   have been since start-up.
-2. `errors` is a rate of errors, which depends on traffic. Make it a ratio.
-3. `duration_p95` is an average. Make it the 95th percentile.
+1. `rate` reads the raw counter instead of a 5-minute rate.
+2. `errors` returns raw 5xx/s instead of a ratio of all requests.
+3. `duration_p95` computes the mean (`_sum / _count`) instead of the 95th percentile from `_bucket`.
 
-Fix all three for the `checkout` service.
+**What to look for:** When fixed, the query returns three rows (`signal`, `value`) for `checkout`: a few requests per second, a small 5xx ratio (a couple of percent, between `0` and `1`), and a p95 latency of a few hundred milliseconds.
+

@@ -40,25 +40,55 @@ quiz:
       explanation: "Attributes without an ECS equivalent become `labels.*`, with dots replaced by underscores. Numeric attributes go to `numeric_labels.*` instead, like `numeric_labels.app_order_total` on the price-order span."
       hint: Look for fields starting with `labels.` in the transaction's metadata tab.
 hints:
-  - "Services → storefront → Transactions → `POST /api/checkout`, then scroll to **Trace sample**."
-  - "Use **View full trace** to see the trace from its root, including the load generator's client span."
+  - "Go to **APM → Services → storefront → Transactions → `POST /api/checkout`**, then scroll down to **Trace sample**."
+  - "Use the sample arrows to pick a healthy (non-failed) checkout trace, and click **View full trace** if you want to see the root caller above `storefront`."
+  - "Click any transaction or span row to open its details drawer; custom string attributes live under **Metadata** as `labels.*`."
 ---
 
-A **trace waterfall** shows one request as a timeline. Each row is a span,
-indented under its parent, with a bar for when it ran. In Kibana, transactions
-(the work a service did for a request) are labelled with their service, and
-spans sit inside them.
+An aggregate latency chart tells you *that* an endpoint takes 150 ms. It does not tell you whether those 150 ms went into JSON serialization, a slow SQL query, or waiting on a downstream API. For that, you open a single **trace waterfall**.
 
-Open **Kibana APM**, pick **storefront → Transactions → POST /api/checkout**,
-and scroll down to **Trace sample**. Use the arrows to step through a few
-samples.
+## Reading the timeline
 
-Things to look for:
+A waterfall plots one request across time. Every row is either a **transaction** (colored by service) or a child **span** indented beneath its parent. Consider a typical multi-service request:
 
-- **Gaps**: time inside a transaction not covered by any child span is the
-  service's own work (or something nobody instrumented).
-- **Sequence**: spans one after another happened in sequence; overlapping
-  spans ran in parallel.
-- **The critical path**: the chain of spans that decides the total duration.
-  Speeding up anything off that path won't make the request faster.
+```text
+time ────────────────────────────────────────────────────────────────►
+[gateway] POST /orders (transaction)         |████████████████████████| 140 ms
+  ├─ validate-cart (internal span)           |██| 10 ms
+  ├─ (uninstrumented gap)                      |██| 10 ms
+  ├─ HTTP POST billing/charge (client span)      |████████████| 60 ms
+  │   └─ [billing] POST /charge (tx)              |██████████| 50 ms
+  │       └─ fraud.check (client span)              |███████| 35 ms
+  └─ HTTP POST shipping/label (client span)                  |████████| 60 ms
+```
+
+Four patterns tell you almost everything you need to know about performance:
+
+1. **Sequential vs. parallel work**: When one bar starts right after another ends (like `billing/charge` followed by `shipping/label`), those calls ran sequentially and their durations add up. Overlapping bars ran concurrently.
+2. **Gaps**: Blank space inside a transaction that isn't covered by any child span is **self-time**—either the service's own CPU work, lock/queue contention, or a library call that nobody instrumented.
+3. **The critical path**: The chain of dependent spans that determines total wall-clock duration. Shaving 5 ms off `validate-cart` barely moves the needle; cutting 30 ms from `fraud.check` (or running billing and shipping in parallel) directly shortens the request.
+4. **Network overhead**: Notice the small margin between the caller's client span (60 ms) and the callee's server transaction (50 ms)—that difference is network transit, TLS, and framework queuing.
+
+## Inspecting span metadata and labels
+
+Clicking any row in the waterfall opens its detail drawer. Standard OpenTelemetry attributes are mapped to Elastic Common Schema (ECS) fields like `http.response.status_code`. Custom attributes that don't have a built-in ECS field are automatically flattened:
+
+- String attributes (e.g. `app.tenant.id`) → `labels.app_tenant_id` (dots become underscores).
+- Numeric attributes (e.g. `app.cart.items`) → `numeric_labels.app_cart_items`.
+
+> [!TIP]
+> Always check **more than one sample**. Use the arrows above the Trace sample waterfall to flip through 3–4 requests so you don't mistake a one-off cold start or card decline for typical behavior.
+
+> [!WARNING]
+> By default, Kibana anchors the waterfall on the service you navigated from. If you want to see the root caller that initiated the trace, click **View full trace** above the timeline.
+
+## Try it
+
+Open **Kibana APM**, navigate to **storefront → Transactions → `POST /api/checkout`**, and scroll down to **Trace sample**.
+
+**What to look for:**
+- The distinct service colors in the legend above the waterfall (note whether `loadgen` appears when you view the full trace).
+- Which child spans under **checkout** run in sequence, and which bar dominates the critical path.
+- The child span inside **payments** that talks to the external provider, and how custom attributes appear in **checkout's** metadata drawer.
+
 

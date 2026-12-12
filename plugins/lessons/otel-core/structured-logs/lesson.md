@@ -31,49 +31,58 @@ checks:
     body: "~\\d"
     count: {max: 0}
 hints:
-  - "`log.info(\"order placed\", extra={\"app.order.id\": order_id, ...})`"
-  - "The failure message should be constant too: `log.warning(\"payment declined\", extra={...})`."
+  - "Replace both f-strings with short constant event names, and pass the dynamic variables in `extra={...}`."
+  - "For placed orders, use `log.info(\"order placed\", extra={\"app.order.id\": order_id, \"app.order.total\": total, \"app.user.id\": user})` — keep `total` as a number, not a formatted string."
+  - "Make the warning message constant too: `log.warning(\"payment declined\", extra={\"app.order.id\": order_id, \"app.order.total\": total})` so no numbers appear in any log body."
 ---
 
-Compare two ways of logging the same event:
+When an incident hits at 3 AM, you search your logs and get 50,000 free-text lines like `uploaded report.pdf (48210 bytes) for u-91`. You can't filter for files over 1 MB without a fragile regex, and your log backend sees 50,000 distinct messages instead of one recurring event.
+
+**Structured logging** splits every log record into two parts: a **constant message body** (the event name) and **typed attributes** (the event data):
+
+```text
+log.info("upload completed", extra={"app.file.bytes": 48210, "app.user.id": "u-91"})
+         └───────┬────────┘         └──────────────────────┬────────────────────┘
+           Body (constant)            Attributes (typed: int, str — queryable)
+```
+
+Compare how the two styles behave in Python with the OpenTelemetry logging bridge:
 
 ```python
-# avoid: every order produces a different message
-log.info(f"order {order_id} placed for {total:.2f} USD by {user}")
+# Avoid: every upload produces a unique string that requires regex parsing
+log.info(f"uploaded {filename} ({size_bytes} bytes) for {user}")
 
-# prefer: one message, the details as attributes
-log.info("order placed", extra={
-    "app.order.id": order_id, "app.order.total": total, "app.user.id": user,
+# Prefer: constant event name + typed attributes via extra=
+log.info("upload completed", extra={
+    "app.file.name": filename,
+    "app.file.bytes": size_bytes,  # stays an int, not a string
+    "app.user.id": user,
 })
 ```
 
-They print similarly, but they're very different to a backend:
-
-| | f-string | constant message + attributes |
+| Question / Operation | f-string log | Constant body + attributes |
 |---|---|---|
-| Unique messages | one per order: thousands | one: `order placed` |
-| "How many orders failed today?" | regex over text | `count by message` |
-| "Orders over 100 USD" | impossible without parsing | `WHERE app.order.total > 100` |
-| Grouping and alerting on a log pattern | breaks | works |
+| Unique message templates | Thousands (one per event) | One (`upload completed`) |
+| "How many uploads failed today?" | Regex scan over raw text | `count` where `body = "upload rejected"` |
+| "Uploads larger than 1 MB" | Fragile regex + cast | `WHERE app.file.bytes > 1000000` |
+| Alerting on a log pattern | Breaks on format tweaks | Exact match on body |
 
-The OpenTelemetry logging bridge turns each `extra` key into a **log
-attribute**, with its type intact. The message becomes the log's **body**.
-Think of the message as the *name of the event* and attributes as its
-*data*.
+> [!TIP]
+> Follow the same dotted, namespaced naming convention as span attributes (`app.order.id`, `app.user.id`). Using identical attribute names across spans and logs lets you query both signals with one filter.
 
-What to avoid in log lines:
+### Common traps
 
-- **No context**: `"error occurred"`. Error *where*, for *which* order?
-- **Secrets and personal data**: tokens, card numbers, emails. Logs get
-  copied everywhere.
-- **Logging what a metric or span already tells you**: a log line per
-  request at INFO is usually a span you haven't written.
+- **Formatting numbers into strings inside `extra`.** Writing `"app.file.bytes": f"{size_bytes}"` destroys numeric typing — range queries like `> 100` stop working. Pass raw `int`, `float`, or `bool` values.
+- **Leaving variables baked into warning or error messages.** Error paths need constant bodies just as much as happy paths so you can group failures reliably.
+- **Logging without context — or logging secrets.** A bare `"error occurred"` is useless; on the flip side, never put tokens, passwords, or card numbers into `extra` because logs are widely replicated.
 
 ## Try it
 
-Rewrite the f-string logs so every message is constant and the details are
-attributes. The Logs tab shows the attributes as chips under each message.
+The starter logs both declined payments and placed orders with f-strings.
 
-> [!TIP]
-> Attribute names follow the same rules as span attributes: dotted and
-> namespaced. Use the same names on spans and logs so you can correlate them.
+1. Rewrite the `log.warning(...)` call to use a constant message (e.g. `"payment declined"`) and pass `app.order.id` and `app.order.total` in `extra`.
+2. Rewrite the `log.info(...)` call to log `"order placed"` with `app.order.id`, `app.order.total` (as a number), and `app.user.id` in `extra`.
+
+### What to look for
+
+Open the **Logs** tab after running. Every row should have a clean constant message (`order placed` or `payment declined`) with no numbers in the body, and its attributes displayed as typed chips underneath.

@@ -24,37 +24,69 @@ checks:
     name: charge-card
     status: [unset, ok]
   count: 2
-hints: ['Inside the `except` block, call `span.record_exception(e)`.', 'Then `span.set_status(Status(StatusCode.ERROR, str(e)))`.']
+hints:
+  - "When you catch an exception inside a span, the SDK never sees it escape—so you must both attach the exception and update the span's status yourself."
+  - "Inside the `except CardDeclined as e:` block, call `span.record_exception(...)` and `span.set_status(...)` using `Status` and `StatusCode` (already imported)."
+  - "Add `span.record_exception(e)` and `span.set_status(Status(StatusCode.ERROR, str(e)))` inside the `except` block."
 ---
 
-When an exception *escapes* a `start_as_current_span` block, the SDK records
-it and sets the span's status to **error** for you. But real code usually
-**catches** errors to retry, fall back or return a nice message, and then the
-span looks perfectly healthy.
+If an unhandled exception escapes a `with tracer.start_as_current_span(...)` block, the SDK catches it on the way out, attaches the stack trace, marks the span `ERROR`, and re-raises it.
 
-A span has a **status** with three values:
+In production, though, you rarely let exceptions crash the process. You catch them—to return a clean HTTP response, log and continue a batch loop, or fall back to a default. The moment you swallow an exception inside the `with` block, the SDK assumes everything succeeded:
 
-| Status | Meaning |
-|---|---|
-| `unset` | The default. *No opinion*: treated as success. |
-| `error` | This operation failed. |
-| `ok` | Explicitly successful. Rarely needed; it overrides lower layers. |
+```text
+Exception escapes `with` block:
+  SDK intercepts ─▶ records "exception" event + sets status = ERROR ─▶ re-raises
 
-When you handle an error, mark the span yourself:
+Exception caught silently inside `with` block:
+  Your `except` handles it ─▶ `with` exits normally ─▶ status stays UNSET (looks green!)
+
+Exception caught AND reported on the span:
+  Your `except` calls record_exception + set_status(ERROR) ─▶ process continues, trace shows red
+```
+
+### The three span statuses
+
+| Status | Meaning | When to use it |
+|---|---|---|
+| `UNSET` | Default ("no opinion"); backends treat it as healthy. | Leave normal, successful spans here. |
+| `ERROR` | This operation failed. | Set whenever the span's work failed—even if you handled the exception. |
+| `OK` | Explicitly successful; overrides a lower layer's error. | Rarely needed. Use when application code decides a library error wasn't a real failure (e.g. an expected cache miss). |
+
+Here is how a webhook dispatcher records a handled timeout without crashing the worker loop:
 
 ```python
 from opentelemetry.trace import Status, StatusCode
 
-except CardDeclined as e:
-    span.record_exception(e)                      # adds an "exception" event with the stack trace
-    span.set_status(Status(StatusCode.ERROR, str(e)))
+with tracer.start_as_current_span("deliver-webhook") as span:
+    try:
+        post_webhook(target_url, payload)
+    except DeliveryTimeout as exc:
+        span.record_exception(exc)
+        span.set_status(Status(StatusCode.ERROR, str(exc)))
 ```
+
+Both calls have distinct jobs:
+
+- `span.record_exception(exc)` appends a structured `exception` **event** containing `exception.type`, `exception.message`, and `exception.stacktrace`. It does **not** change the span's status.
+- `span.set_status(Status(StatusCode.ERROR, str(exc)))` flips the span's status to `ERROR` with a short description so backends flag it in red and count it in error-rate metrics.
+
+### Common traps
+
+- **Calling `record_exception()` without `set_status(ERROR)`.** The stack trace appears under Events, yet the span remains `UNSET` (green) and error-rate alerts miss it completely.
+- **Setting `StatusCode.OK` on every successful span.** Leaving healthy spans `UNSET` is the OpenTelemetry convention; `OK` is reserved for explicitly overriding an error.
+- **Re-raising *and* manually recording.** If you re-raise the exception out of the `with` block, the SDK will already record it for you—manual recording is for exceptions you handle.
+
+> [!NOTE]
+> Backends drive error-rate charts and red badges directly from span status. Elastic marks the transaction as failed; Jaeger highlights the failing span and trace in red.
 
 ## Try it
 
-One of the three cards is declined. The code catches the error, so the run
-succeeds, but the failed span hides the problem. Record it properly.
+In `starter.py`, the loop processes three cards and card `4242-0002` raises `CardDeclined`. The `except` block catches it so the program exits cleanly, but the declined span currently looks identical to the two successful ones.
 
-> [!NOTE]
-> Backends use the status to calculate error rates and to highlight failing
-> traces. Elastic marks the transaction as a failure; Jaeger flags the span in red.
+Update the `except` block to record the exception and mark that span's status as `ERROR`. Press **Run** (`⌘ Enter`).
+
+### What to look for
+
+- **Traces tab**: Three `charge-card` spans appear. Two stay healthy (`UNSET`), and the declined one is highlighted as an **error**.
+- **Events & Status**: Click the failing `charge-card` span to inspect its `ERROR` status description and the attached `exception` event with `CardDeclined` and its stack trace.

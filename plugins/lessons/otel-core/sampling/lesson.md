@@ -20,39 +20,58 @@ checks:
     where: {name: query-index, parent: handle-search}
     count: {min: 15, max: 70}
 hints:
-  - "`TracerProvider(resource=..., sampler=ParentBased(TraceIdRatioBased(0.2)))`"
-  - "`ParentBased` makes child spans follow their parent's decision, whatever rule the parent used."
+  - "`TracerProvider` takes a `sampler=` keyword argument. Wrap a ratio sampler in `ParentBased(...)` so child spans always match their root."
+  - "Use `TraceIdRatioBased(0.2)` as the root sampler inside `ParentBased(...)` to keep ~20% of traces."
+  - "Pass `sampler=ParentBased(TraceIdRatioBased(0.2))` to `TracerProvider(resource=..., sampler=...)`."
 ---
 
-At high traffic, keeping every trace is expensive and rarely useful. A
-**sampler** decides, when a span starts, whether it's recorded and exported.
+At 10,000 requests per second, exporting every trace saturates your network and balloons storage costs — and 99% of those traces are identical healthy `200 OK` responses. A **sampler** keeps a representative fraction of traces while discarding the rest, with one critical requirement: **keep whole traces, never broken fragments**.
 
-```python
-from opentelemetry.sdk.trace.sampling import ParentBased, TraceIdRatioBased
+The standard production sampler combines two pieces: `ParentBased` and `TraceIdRatioBased`:
 
-provider = TracerProvider(sampler=ParentBased(TraceIdRatioBased(0.2)))
+```text
+New span starts
+      │
+      ├── Has a parent? (local or remote via traceparent)
+      │     ├── Parent sampled (…-01)     ──► KEEP
+      │     └── Parent NOT sampled (…-00) ──► DROP
+      │
+      └── Root span (no parent)
+            └── TraceIdRatioBased(0.1)    ──► deterministic check on trace_id
+                  ├── within 10%          ──► KEEP  (propagates …-01 flag)
+                  └── outside 10%         ──► DROP  (propagates …-00 flag)
 ```
 
-- **TraceIdRatioBased(0.2)** keeps about 20% of traces, decided from the
-  trace id. Every service that sees the same trace id makes the *same* decision.
-- **ParentBased(...)** says: if there's a parent, do what it did. Use the
-  ratio only for root spans. Without it, each service applies its own rule to
-  every span. A trace-id ratio still agrees with itself, but if the caller
-  kept a trace for its own reasons (it samples at 50%, or always keeps
-  checkout), a downstream service at 20% would drop its part, and the trace
-  arrives with holes.
-- The decision travels downstream in the `traceparent` flags (`…-01` = sampled).
+In code, you pass the sampler when constructing `TracerProvider`:
 
-This is **head sampling**: decided up front, before anyone knows whether the
-request will be slow or fail. To keep *all* errors and slow traces, you need
-**tail sampling**, done in the Collector after the whole trace has arrived
-(the `tail_sampling` processor).
+```python
+from opentelemetry.sdk.resources import Resource
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.sampling import ParentBased, TraceIdRatioBased
+
+provider = TracerProvider(
+    resource=Resource.create({"service.name": "catalog-api"}),
+    sampler=ParentBased(TraceIdRatioBased(0.1)),  # keep 10% of root traces, whole
+)
+```
+
+- **`TraceIdRatioBased(0.1)`** hashes the `trace_id` deterministically to keep ~10% of traces.
+- **`ParentBased(...)`** checks whether an incoming parent already made a decision (carried in the `traceparent` flags: `…-01` for sampled, `…-00` for dropped) and obeys it. It only invokes the ratio rule on **root spans**.
+
+This is **head sampling**: the decision happens up front when the root span starts, before anyone knows whether the request will error or stall. It's cheap and needs zero buffering, but it can drop an occasional rare error. When you must keep *100%* of errors and slow traces, pair it with **tail sampling** in the Collector (`tail_sampling` processor), which buffers complete traces briefly before deciding.
 
 > [!NOTE]
-> With `opentelemetry-instrument` you'd set the same thing with
-> `OTEL_TRACES_SAMPLER=parentbased_traceidratio` and `OTEL_TRACES_SAMPLER_ARG=0.2`.
+> Under `opentelemetry-instrument`, you configure this exact sampler with environment variables — no code changes needed: `OTEL_TRACES_SAMPLER=parentbased_traceidratio` and `OTEL_TRACES_SAMPLER_ARG=0.2`.
+
+### Common traps
+
+- **Using `TraceIdRatioBased` without `ParentBased`.** If an upstream checkout service samples at 100% and a downstream service runs bare `TraceIdRatioBased(0.2)`, the downstream service drops 80% of its spans even though the parent kept the trace — leaving holes in your waterfalls. Always wrap ratio samplers in `ParentBased(...)`.
+- **Expecting head sampling to retain every failure.** Because the decision is made at span start, an exception thrown 50 ms later cannot un-drop a span. Use Collector tail sampling for error-based retention.
 
 ## Try it
 
-The service handles 200 searches and exports every one of them. Add a sampler
-that keeps about 20% of traces, whole.
+Run the starter **as-is** first — all 200 search requests are exported to **Traces**. Then update `TracerProvider(...)` to attach a `ParentBased(TraceIdRatioBased(0.2))` sampler so roughly 1 in 5 traces are kept.
+
+### What to look for
+
+Open the **Traces** tab after running. You should see roughly 35–45 traces (within 15–70) instead of 200, and **every** exported `handle-search` trace should contain its `query-index` child span — zero orphaned fragments.

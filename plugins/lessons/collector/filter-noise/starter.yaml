@@ -3,11 +3,13 @@
 processors:
   batch:
     timeout: 200ms
-  # TODO: a filter processor that drops health-check spans
+  # TODO: define a filter processor (e.g. filter/healthz) that drops spans
+  #       where attributes["http.route"] == "/healthz"
 
 service:
   pipelines:
     traces:
       receivers: [otlp]
+      # TODO: add your filter processor here, before batch
       processors: [batch]
       exporters: [otlphttp/lab]

@@ -22,36 +22,66 @@ checks:
     attributes: {app.tenant.id: globex}
   count: 1
 - {id: header, type: output, title: The outgoing headers include a `baggage` header, contains: baggage}
-hints: ['`ctx = baggage.set_baggage("app.tenant.id", "acme")`, then `token = context.attach(ctx)`.', 'Downstream, `baggage.get_baggage("app.tenant.id")`
-    reads it back.']
+hints:
+  - "`baggage.set_baggage(...)` returns a new `Context` — attach it with `context.attach(ctx)` and detach it in a `finally` block so tenants don't leak across requests."
+  - "Around `handle_request()`, attach `baggage.set_baggage(\"app.tenant.id\", tenant)` and store the returned token for `context.detach(token)`."
+  - "Inside `apply_discount()`, read `tenant = baggage.get_baggage(\"app.tenant.id\")` and record it with `span.set_attribute(\"app.tenant.id\", str(tenant))`."
 ---
 
-**Baggage** is a set of key/value pairs that travels with the context, the
-same way the trace id does, in a `baggage` HTTP header. Any service downstream
-can read it.
+Your API gateway knows which customer or region a request belongs to, and a helper five function calls (or three services) downstream needs that value on its spans. Threading `tenant_id` or `region` through every function signature and RPC schema just for observability is tedious and brittle.
 
-```python
-from opentelemetry import baggage, context
+**Baggage** solves this by carrying key/value pairs inside the active OpenTelemetry `Context`, riding alongside `traceparent` in a standard W3C `baggage` header whenever you call `propagate.inject()`.
 
-token = context.attach(baggage.set_baggage("app.tenant.id", "acme"))
-try:
-    handle_request()            # everything in here, and every service it calls, sees the tenant
-finally:
-    context.detach(token)
+```text
+Edge handler                          Downstream function / service
+set_baggage("app.region", "eu-west")  get_baggage("app.region") ──► "eu-west"
+token = context.attach(ctx)                  │
+     │                                       ▼ (explicit copy)
+     ├──► traceparent: 00-...         span.set_attribute("app.region", "eu-west")
+     └──► baggage: app.region=eu-west
 ```
 
-Baggage is **not** automatically added to spans: it's context, not
-telemetry. Read it where it's useful and copy it onto spans yourself.
+Because `Context` is immutable, `set_baggage()` returns a *new* context that you must attach — and detach when the request finishes:
+
+```python
+from opentelemetry import baggage, context, trace
+
+tracer = trace.get_tracer("billing")
+
+def charge_card() -> None:
+    with tracer.start_as_current_span("charge-card") as span:
+        region = baggage.get_baggage("app.region")
+        if region:
+            span.set_attribute("app.region", str(region))
+
+def handle_checkout(region: str) -> None:
+    ctx = baggage.set_baggage("app.region", region)
+    token = context.attach(ctx)
+    try:
+        charge_card()  # sees app.region without a parameter; outgoing RPCs get the header
+    finally:
+        context.detach(token)
+```
+
+Notice the explicit `span.set_attribute(...)` call. Baggage is **context**, not telemetry — the SDK will never copy baggage keys onto spans automatically, because you usually only want specific keys on specific spans.
 
 > [!WARNING]
-> Baggage is sent on every outgoing request, including to third parties.
-> Never put secrets or personal data in it, and keep it small.
+> Baggage is injected into **every** outgoing request that uses `propagate.inject()`, including calls to third-party APIs. Never put secrets, auth tokens, or PII in baggage, and keep the payload small.
+
+### Common traps
+
+- **Calling `set_baggage()` without `context.attach()`.** `baggage.set_baggage()` does not mutate the current context; ignoring its return value means downstream code sees `None`.
+- **Forgetting `context.detach(token)` in a `finally` block.** If a worker thread or loop handles multiple requests and you don't detach, the first customer's baggage leaks into the next customer's request.
+- **Expecting baggage to show up in your trace UI automatically.** Unless you read it with `baggage.get_baggage()` and attach it as an attribute (or wire a custom `SpanProcessor`), baggage stays invisible in exported spans.
 
 ## Try it
 
-Two requests arrive, one from tenant `acme` and one from `globex`. Set
-`app.tenant.id` as baggage at the edge for each, and have `apply-discount`
-(deep in the call stack, with no tenant parameter) read it and record it as a
-span attribute. The code
-prints the headers it would send downstream so you can see the `baggage`
-header.
+The starter runs two requests in a loop, one for `acme` and one for `globex`, and prints the outgoing headers produced by `propagate.inject()`.
+
+1. Attach `app.tenant.id` to baggage for the duration of each request, detaching it cleanly in a `finally` block.
+2. Inside `apply_discount()`, read `app.tenant.id` from baggage and record it as a span attribute.
+
+### What to look for
+
+- In **Output**, each `downstream headers:` line should contain both `traceparent` and `baggage` (showing `app.tenant.id=acme`, then `app.tenant.id=globex`).
+- In **Traces**, open each trace and inspect `apply-discount` — each span should carry its own tenant attribute with no bleed-over between requests.

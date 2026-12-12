@@ -26,16 +26,16 @@ incident:
       storefront:
         empty_cart_rate: 0.5
 hints:
-- 'RED metrics are fine. Look at business metrics: checkouts and orders.'
-- Compare 'checkouts that succeeded' with 'orders that were placed'.
-- Which service decides what goes in the cart?
+- "HTTP RED metrics look completely healthy. Browse `shop_*` business metrics in Grafana Explore to see what actually dropped."
+- "Compare the rate of successful checkouts (`shop_checkouts_total{outcome=\"ok\"}`) against the rate of recorded orders (`shop_order_value_USD_count`)."
+- "Checkouts still succeed without producing orders—ask which service builds and submits the cart payload to checkout."
 quiz:
   questions:
   - id: start
     kind: time
     prompt: When did the problem start? (to the minute)
     tolerance_s: 60
-    hint: Look for where the line first leaves its usual band, and use a 1m rate window to see it sharply.
+    hint: "Plot `rate(shop_order_value_USD_count[1m])` (or orders per successful checkout) and mark the exact minute it drops below its baseline band."
   - id: cause
     prompt: Which service is the root cause, not just where the symptom shows?
     options:
@@ -48,8 +48,8 @@ quiz:
     - id: payments
       label: '`payments`'
     answer: storefront
-    explanation: 'Right: symptoms show up upstream, but the cause is here.'
-    hint: Follow the call graph down from where the symptom appears.
+    explanation: "`storefront` is the root cause: it began submitting empty carts to `checkout`. `checkout` treated an empty cart as a valid no-op and returned HTTP 200, which is why neither `checkout` nor `payments` raised an error."
+    hint: "Think about which service owns the user's cart before sending a checkout request downstream."
   - id: mechanism
     prompt: What is happening?
     options:
@@ -62,7 +62,7 @@ quiz:
     - id: latency
       label: Customers give up because the site is slow
     answer: empty
-    explanation: 'Successful checkouts didn''t drop, but orders with a value did. Nothing errored: only a business metric shows it.'
+    explanation: "Half of `storefront`'s checkout requests now carry an empty cart. `checkout` happily returns HTTP 200 (`outcome=\"ok\"`) without charging a card or creating an order, so `shop_order_value_USD_count` drops by ~50% while all RED dashboards stay green. On-call takeaway: HTTP 200 does not guarantee business correctness—alert on business funnel ratios (orders per checkout, revenue per minute), not just 5xx."
   - id: evidence
     kind: query
     backend: victoriametrics
@@ -77,7 +77,7 @@ quiz:
         lt: 0.8
     hint: Divide the rate of `shop_order_value_USD_count` by the rate of `shop_checkouts_total{outcome="ok"}`.
     placeholder: sum(rate(shop_order_value_USD_count[5m])) / sum(rate(shop_checkouts_total{outcome="ok"}[5m]))
-    explanation: That's the evidence. Put it in the incident write-up.
+    explanation: "Dividing `rate(shop_order_value_USD_count[5m])` by `rate(shop_checkouts_total{outcome=\"ok\"}[5m])` directly exposes the broken funnel ratio (~0.5 instead of ~1.0)—clear, indisputable proof of a silent logic failure."
     must_match:
     - pattern: outcome\s*=\s*"ok"
       message: Divide by successful checkouts only (`outcome="ok"`).
@@ -90,23 +90,27 @@ quiz:
       message: HTTP requests include page views and product lookups. Compare against successful checkouts.
 ---
 
-**#finance, 16:20**: *"Revenue today is down about 40% vs the same time last week. Is something broken?"* No alerts have fired.
+**#finance, 16:20**: *"Revenue today is down about 40% vs the same time last week. Is something broken?"*
 
-## Your job
+No alerts have fired. Every engineering dashboard is green—request rates look normal, error rates are flat, and latency is fine. Yet finance is right: money has stopped coming in at the usual rate.
 
-Find out what's wrong using **metrics only**: Grafana dashboards, Explore
-and MetricsQL. Traces and logs are off-limits for this one; in real
-incidents they're often missing, sampled away, or too slow to search.
+## Your mission
 
-1. Press **Start incident**. The shop runs normally for a while, then
-   something changes. The incident runs for 15 minutes.
-2. Find **when** it started, **where** the cause is, and **what** is
-   happening.
-3. Prove it with a query.
+Investigate this incident using **metrics only** (Grafana dashboards, Explore, and MetricsQL). Logs and traces are off-limits.
 
-Hints are below if you get stuck. Each one narrows the search, so try
-without them first.
+1. Press **Start incident**. The shop runs normally at first, then something shifts partway through the 15-minute window.
+2. Find **when** revenue started dropping (to the minute), **which service** is responsible, and **what mechanism** lets failures happen silently.
+3. Prove the drop with a MetricsQL query comparing two stages of the business funnel.
+
+## How to investigate an "all green" outage
+
+HTTP 200 only means a server finished handling a request without crashing—it says nothing about whether the request did useful business work. When engineering dashboards are green and business stakeholders are alarmed, shift your investigation strategy:
+
+- **Rule out RED regressions first:** quickly verify request rates, 5xx rates, and latency across all services. Confirm whether customer traffic actually dropped or if requests are still arriving at normal volume.
+- **Switch to business metrics:** browse domain metrics in Grafana Explore (look for `shop_*` metrics). Check counters and histograms tracking checkouts, orders, and order values.
+- **Compare adjacent funnel steps:** plot two consecutive steps side by side (e.g., requests vs checkouts, or successful checkouts vs completed orders). Where one curve stays flat and the next step falls off a cliff, you have found the exact seam where value is vanishing.
+- **Pinpoint onset time:** apply a **`[1m]` rate window** to the metric that drops so you can read the exact minute the funnel broke.
 
 > [!TIP]
-> Start broad (request rate, errors, latency per service), then narrow. Ask
-> "what changed?" before "what's broken?".
+> When nothing errors, ask *"what input could make a downstream service legally return 200 without doing the expected work?"* and trace which service produces that input. Try investigating before opening the hints below.
+
