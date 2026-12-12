@@ -18,28 +18,71 @@ checks:
   attributes: [app.queue.name]
   changes: true
   changes_hint: Read the queue length inside the callback, so each collection observes the current value.
-hints: ['`meter.create_up_down_counter("jobs.active")`, then `.add(1)` when a job starts and `.add(-1)` when it ends.', '`meter.create_observable_gauge("queue.length",
-    callbacks=[observe])`, where `observe` yields `metrics.Observation(value, attributes)`.']
+hints:
+  - "Use `meter.create_up_down_counter(...)` for `jobs.active` (push `+1`/`-1` as jobs start and finish) and `meter.create_observable_gauge(...)` for `queue.length` (read `len(queue)` inside a callback)."
+  - "Call `active.add(1)` when a job starts and `active.add(-1)` when it finishes so `jobs.active` returns to `0`."
+  - "Write `def observe(options): yield metrics.Observation(len(queue), {\"app.queue.name\": \"emails\"})` and register it with `meter.create_observable_gauge(\"queue.length\", callbacks=[observe])`."
 ---
 
-Not everything only goes up. Two instruments cover values that move both ways:
+A regular counter only goes up, so it can't tell you how many database connections are open *right now*, or whether a backlog is growing or draining. For values that move in both directions, OpenTelemetry provides two instruments — and the choice comes down to **push vs. pull**:
 
-| Instrument | You report | Use it for |
-|---|---|---|
-| **Up-down counter** | *changes*: `+1`, `-1` | things you track as they change: active jobs, open connections |
-| **Observable gauge** | the *current value*, from a callback | things you can only sample: queue length, temperature, memory |
+| Instrument | Mode | You report | Best for |
+|---|---|---|---|
+| **Up-down counter** | Synchronous (push) | Deltas: `+1`, `-1` as events happen | Active requests, open connections, in-flight tasks |
+| **Observable gauge** | Asynchronous (pull) | Current snapshot inside a callback | Queue depth, cache size, CPU temperature, memory usage |
 
-Observable ("asynchronous") instruments don't record anything when your code
-runs. Instead, the SDK calls your **callback** each time it collects:
+```text
+UpDownCounter (your code pushes changes):
+  acquire() ─► .add(+1) ──── ... ──── release() ─► .add(-1)
+  value: 0  ─►    1     ──── ... ────           ─►    0
+
+ObservableGauge (SDK pulls on each collection tick):
+  SDK tick:   ── tick 1 ────────────── tick 2 ────────────── tick 3 ──►
+                   │                     │                     │
+  callback:   yield len(cache)      yield len(cache)      yield len(cache)
+```
+
+Here's how both look for a connection pool and an in-memory session cache:
 
 ```python
-def observe(options):
-    yield metrics.Observation(len(queue), {"app.queue.name": "emails"})
+from opentelemetry import metrics
 
-meter.create_observable_gauge("queue.length", callbacks=[observe])
+meter = metrics.get_meter("storage")
+open_conns = meter.create_up_down_counter(
+    "db.connections.open", unit="{connection}", description="Open DB connections"
+)
+
+def observe_cache(options):
+    yield metrics.Observation(len(session_cache), {"app.cache.name": "sessions"})
+
+meter.create_observable_gauge(
+    "cache.entries", callbacks=[observe_cache], unit="{entry}", description="Cached sessions"
+)
+
+# Around each checkout of a connection:
+open_conns.add(1)
+try:
+    run_query()
+finally:
+    open_conns.add(-1)
 ```
+
+> [!TIP]
+> Keep observable callbacks fast and non-blocking. The SDK invokes them on the metric collection thread every export interval — read an in-memory length or counter, never a slow network call or database query.
+
+### Common traps
+
+- **Forgetting to decrement an `UpDownCounter`.** If you call `.add(1)` when work starts and miss `.add(-1)` on an early return or exception, the metric drifts upward forever and looks like a resource leak. Always pair increments and decrements with `try` / `finally` in production code.
+- **Capturing the value outside the callback.** Writing `size = len(queue)` once at startup and yielding `size` inside the callback freezes the gauge at its initial value. Always read live state *inside* the callback function.
+- **Yielding a bare number.** Callbacks must yield `metrics.Observation(value, attributes)` objects, not raw ints or floats.
 
 ## Try it
 
-Track active jobs with an up-down counter, and report the queue length with
-an observable gauge.
+The starter drains a 12-item `queue` one job at a time.
+
+1. Create an up-down counter `jobs.active` and update it with `+1` when a job starts and `-1` when it finishes.
+2. Create an observable gauge `queue.length` with a callback that yields `len(queue)` tagged with `{"app.queue.name": "emails"}`.
+
+### What to look for
+
+Open the **Metrics** tab after running. `jobs.active` should end at `0` once the loop completes, and `queue.length` (with `app.queue.name="emails"`) should show changing values stepping downward as the queue drains across export ticks.

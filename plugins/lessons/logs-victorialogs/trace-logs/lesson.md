@@ -33,52 +33,55 @@ checks:
     log entries.', success: 'Every failed checkout tells the same story: checkout reserves stock, payments declines the card,
     checkout gets a 402 and logs `payment failed`, storefront gets a 502 and logs `checkout failed`. Six lines, three services,
     one trace_id.'}
-hints: ['Run the first example, copy a `trace_id`, and use it in the second example to see what one failed request logged.',
-  '`field:in(<query> | fields other_field)` keeps entries whose `field` equals any value the subquery returns.', 'Answer:
-    `_time:15m trace_id:in(_time:15m service.name:=checkout severity_text:=ERROR | fields trace_id)`']
+hints:
+- 'Start by running the starter query to inspect checkout''s ERROR lines and grab a `trace_id`, or jump directly to an `in(...)` subquery on `trace_id`.'
+- 'The inner query must end with `| fields trace_id` so it produces a single-column list of trace IDs where `service.name:=checkout` logged `severity_text:=ERROR`.'
+- 'Wrap that inner query inside `_time:15m trace_id:in(...)` with `_time:15m` on both the inner and outer queries, and omit any outer `| fields` pipe so whole log entries are returned.'
 ---
 
-Lines logged inside a span carry its **`trace_id`** and **`span_id`**. One
-request touches several services, and every line it causes, in any service,
-has the same `trace_id`.
+A single failing checkout crosses three services (`storefront` → `checkout` → `payments`), and each writes its own logs. Filtering to `service.name:=checkout` only shows *checkout's* side of the failure—you miss why `payments` declined the card and what `storefront` sent back to the user.
 
-**Step 1: find a failed request.** About 2% of checkouts fail because the
-card is declined, and checkout logs `order <id>: payment failed` at ERROR:
+Because OpenTelemetry attaches the active span's **`trace_id`** and **`span_id`** to every log record written inside it, every line emitted anywhere in the call chain shares the exact same `trace_id`.
 
-```logsql
-_time:15m service.name:=checkout severity_text:=ERROR
-| sort by (_time desc) | limit 5
-| fields _time, trace_id, _msg
+## Two-step correlation vs. one subquery
+
+When debugging a single request interactively, you usually work in two steps:
+1. Query for a failing log line and copy its `trace_id`.
+2. Query `_time:15m trace_id:="<id>" | sort by (_time)` to read the whole request chronologically across all services.
+
+When you want *every* failing request's cross-service logs at once, LogsQL's **`in(...)` subquery** collapses both steps into one query:
+
+```text
+Inner query:  find target log lines ──▶ | fields trace_id ──▶ [id_1, id_2, ...]
+                                                                      │
+Outer query:  _time:15m trace_id:in( ─────────────────────────────────┘ )
+              ──▶ returns ALL lines from ALL services for those traces
 ```
 
-**Step 2: everything that request logged.**
-
-```logsql
-_time:15m trace_id:="<paste the id>"
-| sort by (_time)
-| fields _time, service.name, severity_text, _msg
-```
-
-## Both steps in one query
-
-`in()` accepts a whole query as long as it ends in `fields` with one field.
-Its values become the list to match:
+Here is a parallel example that pulls every log line across all services for every trace where `payments` logged a `WARN`:
 
 ```logsql
 _time:15m trace_id:in(
-  _time:15m service.name:=checkout severity_text:=ERROR | fields trace_id
+  _time:15m service.name:=payments severity_text:=WARN | fields trace_id
 )
 ```
 
-That's "every log line from every trace where checkout logged an error".
-The same pattern finds every line for one user, one order or one host.
+`field:in(<query> | fields <col>)` matches any entry whose `field` equals any value returned by the subquery. The same pattern works for any shared identifier—`trace_id`, `user.id`, `order.id`, or `host.name`.
+
+## Common traps
+
+> [!WARNING]
+> **Three things that break `in(...)` subqueries:**
+> 1. **Forgetting `| fields trace_id`** inside `in(...)` — the subquery must emit a single field, or VictoriaLogs won't know which column to match.
+> 2. **Forgetting `_time:` on the outer query** — the inner `_time:15m` only scopes the subquery; without `_time:15m` on the outer query, VictoriaLogs scans all stored history for those IDs.
+> 3. **Adding `| fields ...` to the outer query** when you need whole log records — that strips away the rest of the columns.
 
 > [!TIP]
-> The trace itself is in your trace backend. In Jaeger, search by the trace
-> id to see the spans these lines were written in.
+> Once you have a `trace_id`, you can paste it straight into your trace backend (such as Jaeger) to inspect the exact spans and timings around those log lines.
 
 ## Try it
 
-Return **every log entry** (all fields, no `fields` pipe on the outer query)
-from the last 15 minutes that belongs to a trace in which **checkout**
-logged an **ERROR**.
+Return **every log entry** (all fields, no trailing `fields` pipe on the outer query) from the **last 15 minutes** that belongs to a trace in which **checkout** logged an **ERROR**.
+
+**What to look for:** rows from multiple services (`storefront`, `checkout`, `payments`) sharing the same `trace_id`. Pick one `trace_id` and read its lines in time order: `checkout` reserves stock, `payments` declines the card, `checkout` logs `payment failed`, and `storefront` logs `HTTP 502`.
+

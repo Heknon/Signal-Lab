@@ -18,33 +18,56 @@ checks:
     title: "`process-batch` links to all three"
     where: {name: process-batch, links: {min: 3}}
 hints:
-  - "Collect `span.get_span_context()` inside each `enqueue` span."
-  - "Pass `links=[trace.Link(ctx) for ctx in contexts]` when starting `process-batch`."
+  - "Inside the `enqueue` loop, capture each span's immutable `SpanContext` before the `with` block exits."
+  - "Append `span.get_span_context()` to `contexts`, then wrap each context in `trace.Link(ctx)`."
+  - "Pass `links=[trace.Link(ctx) for ctx in contexts]` as a keyword argument to `tracer.start_as_current_span(\"process-batch\", links=links)`."
 ---
 
-Parent/child works when one operation *causes* another. Some work doesn't
-fit that shape:
+Parent/child nesting works when **one** operation causes another. Real systems regularly hit shapes where a single parent does not fit:
 
-- A batch job processes 100 messages that came from 100 different requests.
-- A retry starts a fresh trace, but you want to jump back to the original.
-- A scheduled job is *triggered by* a request but runs much later.
+- **Batching**: A worker drains 50 messages originating from 50 different user requests in one database write.
+- **Fan-in / aggregation**: A scheduled rollup job summarizes work triggered by dozens of earlier API calls.
+- **Retries or deferred work**: A retry starts a fresh trace so the original waterfall doesn't stretch across hours, yet you still want a jump link back to the failed attempt.
 
-A span has exactly one parent, but it can have many **links**. A link
-points at another span context, often in a different trace, and says
-*this is related*.
+Every span has at most **one** parent, but it can carry any number of **links**. A link points to another span's `SpanContext` (`trace_id` + `span_id`), usually in a completely different trace, recording *this work is causally related to that work*:
 
-```python
-links = [trace.Link(ctx, {"app.reason": "batched"}) for ctx in contexts]
-with tracer.start_as_current_span("process-batch", links=links):
-    ...
+```text
+trace A:  [ enqueue (o-1) ] ──────┐
+trace B:  [ enqueue (o-2) ] ──────┼──(links)──▶ trace D: [ process-batch ]
+trace C:  [ enqueue (o-3) ] ──────┘
 ```
 
-Pass links when the span **starts** whenever you can: samplers decide at
-start, and only see the links you passed then. (`span.add_link()` exists for
-links you only learn about later, but no sampler will have seen them.)
+Here is how a metrics aggregator collects contexts from incoming ingestion spans and links them onto a periodic flush span:
+
+```python
+pending_contexts = []
+for metric in incoming:
+    with tracer.start_as_current_span("ingest-point") as span:
+        pending_contexts.append(span.get_span_context())
+
+links = [trace.Link(ctx, {"app.reason": "windowed"}) for ctx in pending_contexts]
+with tracer.start_as_current_span("flush-window", links=links):
+    write_batch(incoming)
+```
+
+Notice that `links` is passed when the span **starts**. That timing matters: head-based samplers make their keep/drop decision at span creation and can only inspect links supplied up front. (Python also provides `span.add_link()` for links discovered mid-span, but samplers never see those.)
+
+### Common traps
+
+- **Passing the `Span` object instead of its `SpanContext`.** `trace.Link(...)` expects `span.get_span_context()`, not `span` itself.
+- **Forcing a batch to be a child of one random producer.** Making `process-batch` a child of `o-1` hides `o-2` and `o-3` and makes `o-1`'s trace look artificially slow while it waits for the batch.
+- **Using `span.add_link()` when you already have the contexts.** Always prefer `start_as_current_span(..., links=links)` when the contexts are known before the span begins.
+
+> [!TIP]
+> Links can carry a small attribute dict (like `{"app.reason": "batched"}`) to explain *why* two spans are connected when a span has multiple kinds of links.
 
 ## Try it
 
-Each `enqueue` creates its own trace. Capture their span contexts and link
-`process-batch` to them. In the waterfall, linked spans show a link icon, and
-the detail panel lists the trace ids they point to.
+In `starter.py`, each `enqueue` call runs in its own root trace. Capture each span's context inside the loop, then create `trace.Link` objects and pass them to `process-batch` when it starts.
+
+Press **Run** (`⌘ Enter`).
+
+### What to look for
+
+- **Traces tab**: Four separate traces appear—three individual `enqueue` traces and one `process-batch` trace.
+- **Links panel**: Click `process-batch`. You'll see a link indicator on the span and a **Links** section in the detail panel listing all three upstream `trace_id` / `span_id` pairs so you can jump straight to any triggering `enqueue` trace.

@@ -62,67 +62,72 @@ checks:
   series: {max: 12}
   logs: {max: 4}
   hint: Count the series each metric's attributes multiply out to, and check that no log line repeats what a span says.
-hints: ['Start with Q4: wrap `place_order` in `tracer.start_as_current_span("checkout")` and set the order id, tier and provider
-    on it.', 'Q1 and Q2 are one counter: `orders.add(1, {"outcome": outcome, "app.payment.provider": provider})`. Add it on
-    both paths.', 'Q3: time the whole function with `time.perf_counter()` and `duration.record(seconds, {"app.user.tier":
-    tier})`. Create it with `meter.create_histogram("checkout.duration", unit="s")`.', 'In the `except` block: record the
-    exception and error status on the span, then `log.warning("payment failed", extra={"app.order.id": ..., "app.payment.provider":
-    ...})` inside the span.']
+hints:
+  - "Start with the trace (Q4): wrap `place_order` in a root `checkout` span and attach `app.order.id`, `app.user.tier`, and `app.payment.provider` as span attributes."
+  - "Next, add the two metrics: one `orders` counter (Q1 + Q2) with `outcome` (`\"ok\"` / `\"failed\"`) and `app.payment.provider`, and one `checkout.duration` histogram (Q3, `unit=\"s\"`) timed with `time.perf_counter()` across the *entire* `place_order` call and labelled by `app.user.tier`."
+  - "Finally, handle failures inside the `except PaymentFailed as e:` block: call `span.record_exception(e)` and `span.set_status(Status(StatusCode.ERROR, str(e)))`, and emit one structured `log.warning(\"payment failed\", extra={\"app.order.id\": order[\"id\"], ...})` inside the span—without putting the order ID into the message text."
 ---
 
-The starter is a checkout feature with no telemetry at all. Before it ships,
-operations has written down what they will ask about it:
+The worst way to instrument a new feature is to start from the SDK docs ("let's add a few counters, a couple of spans, and log every step"). That guarantees you will pay for noise while still missing the one answer on-call needs at 2 a.m.
+
+Good instrumentation starts from the **questions** the team will ask in production. Before this checkout feature ships, operations and support have agreed on four:
 
 1. **How many orders per minute, and what share fail?**
 2. **Which payment provider fails most?**
 3. **Is checkout slower for gold users?**
-4. **What happened to order `o-2009`?** Support has the order id and
-   nothing else.
+4. **What happened to order `o-2009`?** (Support has the order ID and nothing else.)
 
-Instrument it so each question has an answer, from the cheapest signal
-that answers it well. Use these names, so the checks can find them:
-`orders` (counter), `checkout.duration` (histogram, seconds) and a
-`checkout` span.
+Your job is to instrument `place_order` from scratch using the exact names the checks expect: an `orders` counter, a `checkout.duration` histogram (in seconds), a root `checkout` span, and a structured failure log.
 
-## Which signal for which question
+## Designing from questions to signals
 
-Sort the questions into two kinds first.
+```text
+Q1: Orders/min + fail share? ──┐
+Q2: Worst payment provider?  ──┴─> Counter: orders{outcome, app.payment.provider}   (2 × 3 = 6 series)
+Q3: Slower for gold users?   ────> Histogram: checkout.duration{app.user.tier}      (2 series)
+Q4: What happened to o-2009? ──┬─> Span: checkout (order.id, user.tier, provider, error + exception)
+                               └─> Failure log: correlated WARNING with app.order.id in extra={}
+```
 
-**Questions about all requests** (1, 2, 3) are aggregates: rates, ratios,
-percentiles. They are metrics. A metric's cost is its number of series, so
-each attribute must have a small, fixed set of values:
+Notice how cleanly the cardinality stays bounded:
 
-| Attribute | Values | Fine on a metric? |
-| --- | --- | --- |
-| `outcome` | ok, failed | yes |
-| `app.payment.provider` | 3 | yes |
-| `app.user.tier` | standard, gold | yes |
-| `app.user.id`, `app.order.id` | unbounded | no |
+| Attribute | Distinct values | Metric label? | Span / Log attribute? |
+| --- | --- | --- | --- |
+| `outcome` | 2 (`ok`, `failed`) | Yes | Optional |
+| `app.payment.provider` | 3 | Yes | Yes |
+| `app.user.tier` | 2 (`standard`, `gold`) | Yes | Yes |
+| `app.order.id`, `app.user.id` | Unbounded | **Never** | Yes |
 
-Questions 1 and 2 are the same counter: `orders` by `outcome` and
-provider is at most 2 × 3 = 6 series, and both answers are a `sum by` away.
-Question 3 needs a distribution, so a histogram by tier: 2 series.
+Combining Q1 and Q2 into a single `orders` counter keeps total metric series at 8 (6 for `orders` + 2 for `checkout.duration`), comfortably inside the 12-series budget.
 
-**Questions about one request** (4) are about a single event, with all its
-detail. That is a span: it can carry the order id, user id, tier and
-provider at no extra cost, and on failure the exception and error status.
+## Why failures need a correlated log too
 
-## Why a log as well?
+In production, traces are usually sampled. At 10% head sampling, 9 out of 10 traces are dropped—including `o-2009`. Writing a single structured `WARNING` log **only on failure**, emitted inside the active `checkout` span, guarantees that support can always find what failed while still linking to the trace whenever it was sampled in.
 
-In production, traces are usually sampled. If this service keeps 10% of
-traces, there is a 90% chance the trace for `o-2009` is gone. A **failure**
-log line, with the order id as an attribute and written inside the span,
-survives sampling and still links to the trace when it was kept.
+Put the identifier in structured attributes (`extra={...}`), never interpolated into the message string. Here is the same pattern in an invoice worker:
 
-Log failures only. A log per successful order would repeat the span for
-every request, which is the duplication the previous lessons removed.
+```python
+# Parallel example: structured failure log inside an active span
+except GatewayError as err:
+    span.record_exception(err)
+    span.set_status(Status(StatusCode.ERROR, str(err)))
+    log.warning(
+        "invoice charge failed",
+        extra={"app.invoice.id": invoice["id"], "app.gateway": gateway},
+    )
+```
+
+> [!WARNING]
+> **Two classic traps in this exercise:**
+> - **Timing only `pay()` instead of the whole checkout.** Gold users also call `loyalty_discount()`, which adds 60–90 ms. Start `time.perf_counter()` at the top of `place_order` and record the elapsed seconds at the end so Q3 reflects what the customer actually waits for.
+> - **Wrong units.** `time.perf_counter()` already returns seconds (`unit="s"`). Multiplying by 1000 will report 80-second checkouts and fail the duration check.
 
 > [!TIP]
-> Questions decide the instrumentation, not the other way round. If nobody
-> can name the question a signal answers, it probably doesn't need to exist
-> yet. When a new question comes up, adding an attribute is a small change.
+> Do not log successful orders. Every order already has a span and a counter increment; logging successes as well would blow past the 4-log budget and repeat the over-instrumentation anti-pattern.
 
 ## Try it
 
-Instrument `place_order` only. Leave the simulated dependencies and the
-traffic loop alone: the checks expect 20 orders, 3 of which fail.
+Instrument `place_order` in the starter file. Leave the simulated dependencies (`loyalty_discount`, `pay`) and the traffic loop at the bottom unchanged—the checks expect 20 orders, 3 of which fail.
+
+**What to look for:** In the inspector, verify you have **20 root `checkout` spans** (3 marked `ERROR` with recorded exceptions), **3 correlated failure logs** with `app.order.id` as an attribute (and not inside the log message text), an `orders` counter split by `outcome` and `app.payment.provider`, and `checkout.duration` showing noticeably higher latency for `gold` than `standard`.
+

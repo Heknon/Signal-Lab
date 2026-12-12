@@ -54,23 +54,50 @@ quiz:
       explanation: "`_count` is a counter of observations, one per request, so its rate is requests per second. `rate(_sum)` is seconds of work per second, which is useful too: divide it by rate(_count) to get the average duration."
       hint: Which of these counts requests rather than seconds?
 hints:
-  - "Open Grafana Explore and type a metric name: the label browser shows every label and value."
-  - "Suffixes give it away: `_total` is a counter, `_bucket`/`_count`/`_sum` are a histogram, no suffix is usually a gauge."
+  - 'Open **Grafana Explore** and type a metric name in the Metrics browser: it lists every label and value that actually exists.'
+  - 'Read the suffix: `_total` marks a monotonic counter, `_bucket`/`_count`/`_sum` mark a histogram, and no suffix usually means a gauge or UpDownCounter.'
+  - 'To count distinct bucket boundaries, aggregate a `_bucket` metric with `count by (le) (...)` in Explore.'
 ---
 
-Prometheus-style metrics have no type attached to the query. You tell what
-something is from its name, and the function you choose has to match:
+Prometheus and VictoriaMetrics don't enforce metric types at query time. Every series is just a name, a set of labels, and floating-point samples. If you wrap a gauge in `rate()`, the database won't stop you — it will quietly treat every downward dip as a counter reset and draw a completely bogus graph.
 
-| Kind | Looks like | Query it with |
-| --- | --- | --- |
-| Counter | `shop_checkouts_total` | `rate()`, `increase()` |
-| Gauge, UpDownCounter | `inventory_stock`, `db_client_connection_count` | the value itself, `avg_over_time()`, `max_over_time()` |
-| Histogram | `…_bucket`, `…_count`, `…_sum` | `histogram_quantile()` over `rate(…_bucket)`; `rate(…_count)` |
+Your safeguard is reading the **naming convention** and matching it to the right function:
 
-Answer the questions below. Use **Grafana Explore** or **VMUI** (links
-below) to check the names and labels yourself rather than guessing.
+| Instrument | Behavior | Name pattern | Query it with |
+| --- | --- | --- | --- |
+| **Counter** (monotonic sum) | Only goes up (resets on restart) | `…_total` (e.g. `shop_checkouts_total`) | `rate()`, `increase()` |
+| **Gauge** | Snapshot of current state (up or down) | No type suffix (e.g. `inventory_stock`) | Raw value, `sum()`, `avg_over_time()`, `max_over_time()` |
+| **UpDownCounter** | Additive value that can go up or down (e.g. in-flight requests, reserved items) | No `_total` suffix (e.g. `db_client_connection_count`) | Same as a gauge — **never** `rate()` |
+| **Histogram** | Distribution of observed values | `…_bucket`, `…_count`, `…_sum` | `histogram_quantile()` on `rate(…_bucket)`; `rate(…_count)` for throughput |
+
+## How a histogram fans out
+
+OpenTelemetry records a single histogram instrument, like `http.server.request.duration`, but VictoriaMetrics stores it as **three related counter families**:
+
+```text
+OTLP Histogram: http.server.request.duration (unit: s)
+  ├── http_server_request_duration_seconds_bucket{le="0.05", ...}  (cumulative counter <= 50 ms)
+  ├── http_server_request_duration_seconds_bucket{le="0.1",  ...}  (cumulative counter <= 100 ms)
+  ├── ...
+  ├── http_server_request_duration_seconds_bucket{le="+Inf", ...}  (cumulative counter: all requests)
+  ├── http_server_request_duration_seconds_count{...}              (total observations)
+  └── http_server_request_duration_seconds_sum{...}                (sum of all observed durations)
+```
+
+Every part of a histogram is a monotonic counter, which is why you wrap `_bucket`, `_count`, and `_sum` in `rate()` or `increase()`. Notice what is *not* stored: percentiles like p95. You can't mathematically average or sum pre-computed percentiles across instances, so histograms store raw bucket counts and estimate percentiles at query time.
+
+### Common traps
+
+- **Calling `rate()` on an `UpDownCounter`.** Because the name has "Counter" in OpenTelemetry, it's tempting to reach for `rate()`. Because it can decrease, VictoriaMetrics omits `_total` and stores it like a gauge.
+- **Forgetting `+Inf` when counting buckets.** Every Prometheus histogram adds an `le="+Inf"` catch-all bucket on top of its explicit upper bounds so observations above the highest boundary are still counted.
 
 > [!NOTE]
-> OpenTelemetry sends each metric with its instrument type. VictoriaMetrics
-> uses it to choose the name (`_total` only for monotonic sums), and that
-> name is all you have to go on at query time.
+> OpenTelemetry attaches instrument metadata when exporting over OTLP. VictoriaMetrics uses that metadata once — at ingestion time — to decide whether to append `_total`. After that, the metric name is all you have at query time.
+
+## Try it
+
+Use **Grafana Explore** or **VMUI** (links below) to inspect the live metrics and answer the five questions below.
+
+### What to look for
+
+Don't guess metric names or bucket counts from memory: type the metric prefix into Explore's autocomplete or run `count by (le) (...)` to verify the exact labels present in the lab.

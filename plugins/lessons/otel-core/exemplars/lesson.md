@@ -21,36 +21,50 @@ checks:
   title: Each search is a `search` span
   where: {name: search}
   count: {min: 20}
-hints: ['Record the measurement *while the span is active*: move `duration.record(...)` inside the `with` block.']
+hints:
+  - "The SDK can only attach a `trace_id` and `span_id` to a metric measurement if a span is *currently active* when `.record()` runs."
+  - "Check where `duration.record(...)` sits relative to the `with tracer.start_as_current_span(\"search\")` block."
+  - "Indent `duration.record(time.perf_counter() - start)` one level so it executes inside the `with` block before the span closes."
 ---
 
-A histogram tells you p99 latency jumped at 14:02. It can't tell you *which*
-request was slow. A trace can, but which one, out of millions?
+Your alert fires: p99 latency jumped to 800 ms at 14:02. The histogram confirms the spike happened, but it can't tell you *why*. Traces have the answer, yet hunting through millions of traces around 14:02 to find one slow request is tedious guesswork.
 
-An **exemplar** is a sample measurement stored alongside a metric data
-point, together with the trace and span id that were active when it was
-recorded. Dashboards show exemplars as dots on the latency graph: click the
-slow one and you're in its trace.
+An **exemplar** bridges metrics and traces. It attaches a representative sample — the exact measurement plus the active `trace_id` and `span_id` — directly to a metric data point:
 
-The Python SDK attaches exemplars automatically when a measurement is
-recorded **inside a sampled span** (`OTEL_METRICS_EXEMPLAR_FILTER=trace_based`,
-the default):
+```text
+Metrics (aggregated)                        Traces (individual request)
+payment.charge.duration                     trace_id: 9f3c...a120
+  bucket ≤ 0.05s : 41                       └─ charge-payment (184 ms)
+  bucket ≤ 0.25s :  3 ── exemplar ────────►    span_id: 7b2e...
+                         val=0.184s            app.gateway: "stripe"
+                         trace_id=9f3c...      db.query: 162 ms  ◄── root cause
+```
+
+With the default exemplar filter (`OTEL_METRICS_EXEMPLAR_FILTER=trace_based`), the Python SDK attaches exemplars **automatically** — no extra arguments needed — as long as `.record()` runs **while a sampled span is active**:
 
 ```python
-with tracer.start_as_current_span("search"):
-    ...
-    duration.record(elapsed)      # inside the span → exemplar with its trace_id
-duration.record(elapsed)          # outside → just a number
+start = time.perf_counter()
+with tracer.start_as_current_span("charge-payment"):
+    call_gateway()
+    charge_duration.record(time.perf_counter() - start)  # inside span → gets trace_id + span_id
+
+# Recording out here has no active span → just a bare number, no exemplar
 ```
+
+> [!NOTE]
+> Backend support varies. Prometheus and Grafana render exemplars as clickable dots overlaid on latency charts; VictoriaMetrics accepts OTLP exemplars but does not store them. Signal Lab's inspector shows the raw exemplars exported by the SDK.
+
+### Common traps
+
+- **Recording after the `with` block exits.** It's natural to measure `time.perf_counter() - start` right after a `with` block finishes, but exiting the block pops the span from context. Move `.record()` to the last line *inside* the block (or a `finally` inside it).
+- **Expecting exemplars for unsampled traces.** Under `trace_based` filtering, measurements recorded inside an unsampled span do not attach exemplars — otherwise the link would point to a trace that was never exported.
+- **Mismatched units.** `time.perf_counter()` returns seconds, which already matches `unit="s"`. Don't multiply by 1000.
 
 ## Try it
 
-The starter records each duration *after* its span has ended, so there's no
-trace to point to. Move the measurement inside the span and run again. In
-the Metrics tab, the card's **exemplar → trace** link jumps to the slowest
-request's waterfall.
+1. Run the starter **as-is** and check the **Metrics** tab — `search.duration` records all 25 searches, but has no exemplar links because `.record()` runs after each span ends.
+2. Move `duration.record(...)` inside the `with tracer.start_as_current_span("search")` block and run again.
 
-> [!NOTE]
-> Backend support varies. Prometheus and Grafana display exemplars;
-> VictoriaMetrics accepts them but doesn't store them. Here, the lab's
-> inspector shows what the SDK actually exported.
+### What to look for
+
+In the **Metrics** tab, the `search.duration` card now displays an **exemplar → trace** link. Click it to jump straight to the slow `search` span in the **Traces** waterfall.

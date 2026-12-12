@@ -26,50 +26,59 @@ checks:
     where: {kind: client, attributes: {server.address: "~^(eu|us)\\.prices\\.example$|^fx\\.example$"}}
     count: {min: 3}
 hints:
-  - "Run the starter and open the Map tab: one dashed box per host. You want one per service."
-  - "`span.set_attribute(\"peer.service\", ...)` on each client span. Add a `peer` parameter to `http_get`."
-  - "Keep `server.address` as it is: it's still the right answer to *where* each call went."
+  - "Run `starter.py` and open the **Map** tab: you'll see three dashed boxes—one per hostname—instead of one per logical service."
+  - "Add a `peer: str` parameter to `http_get` and call `span.set_attribute(\"peer.service\", peer)` while keeping `server.address` intact."
+  - "Pass `\"price-api\"` for both `eu.prices.example` and `us.prices.example`, and `\"fx-rates\"` for `fx.example`."
 ---
 
-Your service calls a price API that runs in two regions, `eu.prices.example`
-and `us.prices.example`, and an exchange-rate API at `fx.example`. Neither is
-instrumented: you only know about them from your own client spans. Run the
-starter and open the **Map** tab: three dashed boxes, one per hostname, and
-nothing says two of them are the same service.
+Real services rarely talk to a single static hostname. You call regional endpoints (`eu.prices.example`, `us.prices.example`), ephemeral pod IPs (`10.0.3.7`), or blue/green deployments. When those callees aren't instrumented, a service map only sees `server.address`—turning one logical dependency into a clutter of separate boxes:
 
-Two attributes describe the other end of a call, and they answer different
-questions:
+```text
+Without peer.service (one node per host):
+  price-fetcher ─┬─▶ eu.prices.example  (1x)
+                 ├─▶ us.prices.example  (1x)
+                 └─▶ fx.example         (1x)
 
-| Attribute | Answers | Example |
-|---|---|---|
-| `server.address` | where did this call connect? | `eu.prices.example`, `10.0.3.7` |
-| `peer.service` | which logical service is that? | `price-api` |
-
-They differ whenever several hosts are one service (regions, replicas behind
-IPs, a blue and a green deployment) or one host is a gateway in front of
-several services. With only `server.address`, a map shows one box per host;
-with `peer.service`, one box per service.
-
-```python
-span.set_attribute("server.address", "eu.prices.example")  # where
-span.set_attribute("peer.service", "price-api")            # who
+With peer.service (one node per logical service):
+  price-fetcher ─┬─▶ price-api          (2x)
+                 └─▶ fx-rates           (1x)
 ```
 
-Keep both. `server.address` still matters: when only the EU region is slow,
-that's the attribute that shows it.
+Two attributes describe the remote side of a `CLIENT` call, and they answer different questions:
+
+| Attribute | Question answered | Example |
+|---|---|---|
+| `server.address` | *Where* did the network socket connect? | `eu.prices.example`, `10.0.3.7` |
+| `peer.service` | *Which logical service* lives behind that address? | `price-api` |
+
+Here is how a notification worker groups two regional SMTP relays under one logical dependency while keeping each host visible for debugging:
+
+```python
+def send_email(host: str, peer: str) -> None:
+    with tracer.start_as_current_span("POST", kind=SpanKind.CLIENT) as span:
+        span.set_attribute("server.address", host)   # e.g. smtp-eu.mail.example
+        span.set_attribute("peer.service", peer)     # e.g. mail-relay
+        ...
+```
+
+Always keep **both** attributes. `peer.service` gives your service map and dependency dashboards one clean node for `mail-relay`, while `server.address` lets you filter down to `smtp-eu.mail.example` the moment only the EU region starts timing out.
+
+### Common traps
+
+- **Replacing `server.address` with `peer.service`.** If you overwrite `server.address` with `"price-api"`, you lose the real hostname needed to isolate single-region or single-host failures.
+- **Using `peer.service` on an already-instrumented callee with a different name.** When the callee emits its own `SERVER` spans, the map names the node from the callee's `service.name`. Use the same name in `peer.service` so client and server views never disagree.
+- **Putting a queue or topic name in `peer.service`.** Topics and queues are broker destinations, not services—they use `messaging.destination.name`, which you'll see in the next lesson.
 
 > [!NOTE]
-> `peer.service` is for callees you **can't** instrument: third-party APIs,
-> managed databases, another team's service. When the callee is instrumented,
-> its own server span names it, and the map uses that instead. The value
-> should match the name that service would use for itself, so the two never
-> disagree.
+> `peer.service` is specifically for callees you **cannot** instrument yourself—third-party APIs, managed databases, or external teams' services.
 
 ## Try it
 
-1. Run the starter and look at the Map tab: `eu.prices.example`,
-   `us.prices.example` and `fx.example`.
-2. Give `http_get` a `peer` parameter and set `peer.service` from it.
-3. Pass `"price-api"` for both prices hosts and `"fx-rates"` for `fx.example`.
-4. Run again: two boxes, `price-api` (called 2×) and `fx-rates`. Click the
-   `price-api` arrow to open one of the calls in Traces: the host is still there.
+1. Run `starter.py` first and open the **Map** tab: you'll see three bare hostnames (`eu.prices.example`, `us.prices.example`, `fx.example`).
+2. Add a `peer: str` parameter to `http_get` and set `peer.service` on the `CLIENT` span (keep `server.address` untouched).
+3. Update the three calls in `refresh prices` to pass `"price-api"` for both prices hosts and `"fx-rates"` for `fx.example`, then press **Run** (`⌘ Enter`).
+
+### What to look for
+
+- **Map tab**: The three hostname boxes collapse into two logical external dependencies: `price-api` (called `2×`) and `fx-rates` (called `1×`).
+- **Traces tab**: Click the `price-api` arrow on the map (or open the trace directly) and inspect the two `GET` spans—each still preserves its exact regional `server.address`.

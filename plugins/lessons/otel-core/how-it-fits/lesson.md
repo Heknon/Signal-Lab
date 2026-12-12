@@ -24,6 +24,7 @@ quiz:
         - {id: lang, label: "A query language for traces"}
       answer: protocol
       explanation: OTLP (gRPC or HTTP, protobuf or JSON) is how SDKs, Collectors and backends exchange traces, metrics and logs.
+      hint: Look at what the letters stand for — OpenTelemetry Protocol.
     - id: collector
       prompt: In this lab, why does telemetry go through a Collector instead of straight to the backends? Pick all that apply.
       multiple: true
@@ -33,7 +34,8 @@ quiz:
         - {id: decouple, label: "Apps only need to know one endpoint; backends can change without redeploying them"}
         - {id: required, label: "The SDK can't export without a Collector"}
       answer: [fanout, process, decouple]
-      explanation: The SDK can export directly, but a Collector decouples apps from backends and centralises processing.
+      explanation: The SDK can export directly to any OTLP-compatible backend, but a Collector decouples apps from backends and centralises processing.
+      hint: Ask whether the Collector is strictly mandatory, or an architectural buffer that adds routing and processing.
     - id: env
       prompt: The lab runs your code as `opentelemetry-instrument python main.py`. Where does the SDK learn the export endpoint?
       options:
@@ -42,32 +44,47 @@ quiz:
         - {id: backend, label: "It discovers the backend automatically"}
       answer: env
       explanation: Auto-configuration reads the standard `OTEL_*` variables. Open the Environment tab in any code lesson to see them.
+      hint: The starter code never imports an exporter or mentions a URL, so the config has to come from the process environment.
 ---
 
-OpenTelemetry (OTel) is a standard for producing telemetry: **traces**,
-**metrics** and **logs**. It doesn't store or display anything. That's the
-backend's job. Five parts work together:
+Every time an engineering team switches observability vendors—or adds a second backend for metrics or long-term storage—they used to face the same painful chore: ripping out proprietary agents and rewriting instrumentation across dozens of services.
 
-| Part | What it does |
-|---|---|
-| **API** | Interfaces your code calls: `get_tracer()`, `start_span()`, `create_counter()`. No-op until an SDK is installed. |
-| **SDK** | The implementation: samples, batches and exports what the API records. |
-| **OTLP** | The protocol everything speaks, over gRPC (`:4317`) or HTTP (`:4318`). |
-| **Collector** | An optional pipeline in the middle that receives, processes and exports telemetry. |
-| **Backend** | Stores and queries it: Elastic, VictoriaMetrics, Jaeger, and many others. |
+OpenTelemetry (OTel) eliminates that coupling. It is a vendor-neutral standard for **producing and transporting** three signals: **traces**, **metrics**, and **logs**. Crucially, it does not store or visualize anything—that stays the backend's job.
 
-In this lab a span takes this path:
+Five moving parts make the pipeline work:
+
+| Part | Role | Who owns it |
+|---|---|---|
+| **API** | Thin interfaces your code calls (`get_tracer()`, `start_as_current_span()`, `create_counter()`). Safe no-op if no SDK is installed. | Both libraries and applications |
+| **SDK** | The runtime implementation: generates IDs, samples, batches, and exports recorded signals. | Applications only |
+| **OTLP** | The wire protocol and data model spoken over gRPC (`:4317`) or HTTP (`:4318`). | Everything in the pipeline |
+| **Collector** | An optional proxy/pipeline that receives, transforms (filters, redacts, tail-samples), and fans out telemetry. | Platform / infra team |
+| **Backend** | Stores, indexes, and queries the data (Jaeger, Elastic, VictoriaMetrics, Grafana Tempo, Datadog, etc.). | Platform / vendor |
+
+In Signal Lab, every span you emit travels along this path:
 
 ```text
-your code ─API→ SDK ─OTLP→ Collector ─┬→ Elastic / Jaeger / VictoriaMetrics …
-                                      └→ the lab's live inspector
+your code ──API──▶ SDK ──OTLP──▶ Collector ──┬──▶ Jaeger / Elastic / VictoriaMetrics …
+                   ▲                         └──▶ Signal Lab live inspector
+                   │
+      OTEL_* env vars (endpoint, service.name, protocol)
 ```
 
-Because the code only talks to the API, and the SDK only talks OTLP,
-**swapping a backend never touches application code**. That's the core
-promise of OpenTelemetry, and the reason this course works with whichever
-backends you enable.
+Notice the boundary: your application code only ever imports the **API**, and the **SDK** only speaks **OTLP** to whatever address `OTEL_EXPORTER_OTLP_ENDPOINT` specifies. Swapping backends, adding a second destination, or redacting PII happens in Collector config—without touching or redeploying application code.
+
+### API vs. SDK: why the split matters
+
+If you maintain an HTTP client or database driver, you want to emit spans when users call your library, but you cannot dictate where those users send their telemetry. By depending **only** on `opentelemetry-api`, your library adds near-zero overhead when a caller doesn't use OTel, and lights up automatically the moment the caller installs and configures the SDK.
+
+### Common traps
+
+- **Looking for "the OpenTelemetry UI."** OTel stops at OTLP export. You always pair it with a backend (or Signal Lab's built-in inspector) to view traces and metrics.
+- **Hardcoding exporter URLs in application code.** Keep export destinations in `OTEL_*` environment variables so the same container image works locally, in staging, and in production.
+- **Thinking the Collector is mandatory.** An SDK *can* export OTLP directly to a backend. Teams add a Collector to decouple deploys from backend changes, centralize batching/redaction, and fan out one stream to multiple tools.
 
 > [!TIP]
-> Already comfortable with this? Mark the module as known on the course page
-> and jump straight to **Traces**.
+> Already comfortable with OTel's architecture? You can mark this module as known on the course page and jump straight to **Your first span**.
+
+## Try it
+
+Answer the four questions below to lock in which component owns which job. Once you move on to the first coding lesson, open the **Environment** tab under the editor to see the exact `OTEL_*` variables wiring the SDK to the lab's Collector.

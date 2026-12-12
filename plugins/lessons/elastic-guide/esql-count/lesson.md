@@ -29,39 +29,53 @@ checks:
     hint: "Keep only `processor.event == \"transaction\"` and the last 15 minutes (`@timestamp > NOW() - 15 minutes`), then `STATS transactions = COUNT(*) BY service.name`."
     success: storefront and inventory handle about twice as many requests as checkout and payments.
 hints:
-  - "ES|QL is a pipeline: `FROM ... | WHERE ... | STATS ... | SORT ...`. Each `|` takes the previous table and transforms it."
-  - "Name a computed column with `=`: `STATS transactions = COUNT(*) BY service.name`."
-  - "Answer: `FROM traces-apm* | WHERE processor.event == \"transaction\" AND @timestamp > NOW() - 15 minutes | STATS transactions = COUNT(*) BY service.name | SORT transactions DESC`"
+  - "ES|QL is a pipeline (`FROM ... | WHERE ... | STATS ... | SORT ...`). Check the starter query: it already filters the time window, so you need to narrow `processor.event` and change the grouping."
+  - "Combine two conditions in `WHERE` with `AND`: keep only `processor.event == \"transaction\"` alongside `@timestamp > NOW() - 15 minutes`."
+  - "Group by `service.name` and name the aggregated column `transactions`: `STATS transactions = COUNT(*) BY service.name`, then sort descending."
 ---
 
-**ES|QL** is Elasticsearch's piped query language. A query is a chain of
-commands; each one takes a table and returns a new one:
+Kibana's APM screens are great for standard views, but the moment you want a custom slice—comparing volume across services, grouping by a custom label, or building a cross-signal panel—you reach for **ES|QL** (Elasticsearch Query Language).
+
+## The ES|QL pipeline mental model
+
+Unlike SQL, where clauses jump around in execution order, ES|QL reads top to bottom as a table pipeline. Each `|` passes the current table into the next command:
+
+```text
+FROM traces-apm*        ──► raw documents (transactions + spans mixed together)
+  │ WHERE ...           ──► filter rows by field values and time window
+  │ STATS ... BY ...    ──► collapse rows into 1 summary row per group
+  │ SORT ... DESC       ──► order the summary table
+  │ LIMIT ...           ──► keep only the top N rows
+```
+
+Here is a parallel example that counts **spans** by `span.type` over the last 10 minutes:
 
 ```esql
 FROM traces-apm*
-| WHERE processor.event == "transaction" AND @timestamp > NOW() - 15 minutes
-| STATS transactions = COUNT(*) BY service.name
-| SORT transactions DESC
+| WHERE processor.event == "span" AND @timestamp > NOW() - 10 minutes
+| STATS spans = COUNT(*) BY span.type
+| SORT spans DESC
 ```
 
-- `FROM traces-apm*` reads the APM trace data streams.
-- `WHERE` filters rows. Note `==` for equality and double quotes for strings.
-- `STATS ... BY` aggregates, like SQL's `GROUP BY`.
-- `SORT`, `LIMIT` and `KEEP` (pick columns) shape the output.
+Notice the syntax details that trip people up at first:
+- **`==` vs `=`**: use `==` for equality tests in `WHERE`, and single `=` to name a computed column in `STATS` or `EVAL`.
+- **Double quotes**: string literals like `"span"` or `"transaction"` use double quotes.
+- **`KEEP` and `LIMIT`**: handy when inspecting raw rows so you don't drown in 80+ APM columns.
 
-## Transactions and spans live together
+## Common trap: transactions and spans share one index
 
-APM Server writes transactions *and* spans into `traces-apm*`. The
-`processor.event` field tells them apart (`"transaction"` or `"span"`).
-Forget the filter and you count every span too: database calls, outgoing
-HTTP calls, the ASGI `http send` spans and so on.
+APM Server writes both transactions *and* child spans into `traces-apm*`. They are separated by a single field: `processor.event`, which is either `"transaction"` or `"span"`.
 
-> [!NOTE]
-> The lab runs your query exactly as written, without a time picker, so put
-> the time range in the query: `@timestamp > NOW() - 15 minutes`. (In Kibana's
-> ES|QL editor the time picker filters for you.)
+If you omit `processor.event == "transaction"`, your count includes every outgoing HTTP call, database query, and internal framework span—easily inflating request counts by 5–10×. Run the starter query first to see how many span documents exist compared to transactions.
+
+> [!WARNING]
+> **Explicit time window required:** The lab executes your ES|QL query directly against Elasticsearch without Kibana's UI time picker. Always include `@timestamp > NOW() - 15 minutes` in your `WHERE` clause (in Kibana's ES|QL editor, the time picker injects that filter for you).
 
 ## Try it
 
-Count **transactions** per `service.name` over the **last 15 minutes**, in a
-column called `transactions`.
+Modify the starter query to count **transactions** per `service.name` over the **last 15 minutes**, naming the count column `transactions` (and sorting highest first so it's easy to read).
+
+**What to look for:**
+- One row per instrumented service (`storefront`, `inventory`, `checkout`, `payments`, and possibly `loadgen`).
+- `storefront` and `inventory` should show roughly **twice** as many transactions as `checkout` and `payments`, because product browsing hits `storefront` and `inventory` without touching checkout or payments.
+

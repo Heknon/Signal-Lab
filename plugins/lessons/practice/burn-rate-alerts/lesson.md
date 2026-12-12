@@ -28,85 +28,61 @@ checks:
     title_contains: burn rate
     expr_contains: ["[1h]", "[5m]"]
 hints:
-  - "Alerting → Alert rules → New alert rule. The title must contain “burn rate”, for example “Storefront burn rate”."
-  - "Query A uses `[1h]`, query B the same with `[5m]`. Set both to **Instant**."
-  - "Remove the default Reduce and Threshold expressions, add a **Math** expression `$A > 14.4 && $B > 14.4`, and make it the alert condition."
-  - "Nothing is checked until you **Save rule and exit**."
+  - "Go to **Grafana → Alerting → Alert rules → New alert rule** and give it a title containing `burn rate` (e.g., `Storefront burn rate`)."
+  - "Create two **Instant** VictoriaMetrics queries in **Code** mode: Query A computes `(5xx_rate / total_rate) / 0.01` over `[1h]` for `service_name=\"storefront\"`, and Query B runs the exact same expression over `[5m]`."
+  - "Delete Grafana's default *Reduce* and *Threshold* expressions, add a **Math** expression `$A > 14.4 && $B > 14.4`, set it as the alert condition, assign a folder/evaluation group, and click **Save rule and exit** before checking."
 ---
 
-An SLO gives you a better thing to alert on than CPU or error counts: **how
-fast the error budget is being spent**. That speed is the **burn rate**:
+Single-window threshold alerts are why on-call rotations burn out. Alert on `"5xx > 10/min"` and it pages every afternoon peak while missing a 50% outage at 3 a.m. Alert on `"error ratio > 1% for 5 minutes"` and a harmless 2-minute deploy blip wakes someone up. Alert over a 1-hour window alone and the alert keeps firing for 55 minutes *after* you rolled back and fixed the site.
+
+**Multi-window burn-rate alerts** fix all three problems. Instead of alerting on raw error counts or CPU, you alert on **how fast the error budget is being consumed**:
 
 ```text
-burn rate = observed error ratio / allowed error ratio      # allowed = 1 - SLO
+burn rate = observed error ratio / allowed error ratio        # allowed = 1 - SLO (0.01 for 99%)
 ```
 
-A burn rate of 1 spends the budget exactly over the SLO window. At 14.4, a
-30-day budget is gone in about two days (30 ÷ 14.4 ≈ 2.1), and one hour at
-that rate uses 2% of it. That's worth waking someone for.
+- **Burn rate = `1`:** you spend 100% of your 30-day budget in exactly 30 days.
+- **Burn rate = `14.4`:** you burn **2% of a 30-day budget in just 1 hour** (exhausting the entire month in `30 / 14.4 ≈ 2.1` days). At a 99% SLO, that means **14.4% of requests are failing**—definitely worth a 3 a.m. page.
 
-## Why not alert on CPU or a fixed error count?
-
-- **CPU at 90%** is a cause, not a symptom. It might be harmless, or the
-  target your autoscaler aims for, and it misses failures that don't use CPU
-  at all, such as a dependency returning errors.
-- **"More than 10 errors a minute"** means something different at 20 and at
-  20,000 requests a minute, so it's either noisy at peak or blind at night.
-- **A burn rate** is tied to what users experience (failed requests), scales
-  with traffic, and says how urgent things are: a slow burn becomes a ticket,
-  a fast burn a page.
-
-## Two windows
-
-A 1-hour window alone is slow to fire and slow to clear: after the problem
-is fixed, it keeps firing until the bad hour has scrolled out. A 5-minute
-window alone is noisy. Requiring **both** gives an alert that fires when
-the long window has seen real budget loss, and stops as soon as the short
-window shows it's over. This is the multi-window approach from Google's SRE
-workbook.
-
-## Build it in Grafana
-
-Open **Grafana → Alerting → Alert rules → New alert rule**.
-
-**1. Name:** `Storefront burn rate` (the title must contain “burn rate”).
-
-**2. Query A**, data source *VictoriaMetrics*, in **Code** mode, type
-**Instant**: the 1-hour burn rate for a 99% SLO.
-
-```promql
-(
-  sum(rate(http_server_request_duration_seconds_count{service_name="storefront", http_response_status_code=~"5.."}[1h]))
-  /
-  sum(rate(http_server_request_duration_seconds_count{service_name="storefront"}[1h]))
-) / 0.01
-```
-
-**3. Query B:** **Add query**, the same expression with `[5m]` in both
-places, also **Instant**.
-
-**4. Condition.** Delete the default *Reduce* and *Threshold* expressions.
-Add a **Math** expression:
+## Why two windows beat one
 
 ```text
-$A > 14.4 && $B > 14.4
+  Outage starts                 Fix deployed
+       │                             │
+  [1h] ░░░░██████████████████████████████████████  (high precision: confirms real budget loss, slow to clear)
+  [5m] ░░░░██████████████████████████░░░░░░░░░░░░  (fast reset: clears minutes after the fix lands)
+  AND  ░░░░██████████████████████████░░░░░░░░░░░░  ──> Pages fast on real outages, stops immediately on recovery
 ```
 
-and set it as the alert condition.
+Requiring **both** the long window (`[1h]`) and the short window (`[5m]`) to exceed `14.4` means brief spikes don't page, real outages do, and the alert resolves within minutes of recovery.
 
-**5. Folder and evaluation.** Pick the *Signal Lab* folder, create an
-evaluation group (for example `slo`, every 1m), and set the pending period
-to `2m`.
+| Severity | Burn rate | Long / short window | Budget consumed in long window | Routing |
+| --- | --- | --- | --- | --- |
+| Fast burn | **14.4×** | `1h` and `5m` | 2% of 30d budget | **Page immediately** |
+| Medium burn | **6×** | `6h` and `30m` | 5% of 30d budget | **Page** |
+| Slow burn | **1×** | `3d` and `6h` | 10% of 30d budget | **Ticket (business hours)** |
 
-**6.** **Save rule and exit**, then press **Check** here.
+> [!WARNING]
+> **Two classic Grafana alerting traps:**
+> 1. **Leaving the default *Reduce* and *Threshold* expressions attached.** When both queries are set to **Instant**, delete those default expressions and replace them with a single **Math** expression (`$A > 14.4 && $B > 14.4`) marked as the alert condition.
+> 2. **Forgetting to save.** Previewing a rule does not persist it—the check only sees the rule after you click **Save rule and exit**.
 
-> [!TIP]
-> Does it fire? Probably not: the storefront normally fails 1 to 2% of
-> requests, a burn rate of 1 or 2. Watch query A and B in the rule's preview,
-> or in Explore. If a chaos lesson or someone else on this lab injects
-> errors into checkout, both climb, B first.
+## Try it: build the fast-burn rule in Grafana
 
-> [!NOTE]
-> The SRE workbook pairs several of these: 14.4 over 1h and 5m pages,
-> 6 over 6h and 30m pages, and 1 over 3 days and 6h opens a ticket. One rule
-> is enough to see the idea.
+Open **Grafana → Alerting → Alert rules → New alert rule** and configure:
+
+1. **Rule name:** `Storefront burn rate` (must include `burn rate`).
+2. **Query A** (data source *VictoriaMetrics*, **Code** mode, type **Instant**) — 1-hour burn rate for a 99% SLO (`0.01` budget):
+   ```promql
+   (
+     sum(rate(http_server_request_duration_seconds_count{service_name="storefront", http_response_status_code=~"5.."}[1h]))
+     /
+     sum(rate(http_server_request_duration_seconds_count{service_name="storefront"}[1h]))
+   ) / 0.01
+   ```
+3. **Query B** (**Add query**, **Code** mode, type **Instant**): the exact same expression with `[5m]` in both places.
+4. **Condition:** Delete the default *Reduce* and *Threshold* expressions, add a **Math** expression `$A > 14.4 && $B > 14.4`, and set it as the alert condition.
+5. **Folder & evaluation:** Choose the *Signal Lab* folder, pick or create an evaluation group (e.g., `slo`, every `1m`), set pending period to `2m`, and click **Save rule and exit**.
+
+**What to look for:** Press **Preview** before saving (or check the queries in Explore). Under normal Signal Shop traffic (~1–2% errors), both `$A` and `$B` sit around `1`–`2` so the alert stays green (`Normal`). If errors are injected into checkout or storefront, `$B` (`[5m]`) climbs first, followed by `$A` (`[1h]`). Once saved, click **Check** here.
+

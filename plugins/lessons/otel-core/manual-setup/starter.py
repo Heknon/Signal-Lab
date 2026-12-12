@@ -17,4 +17,5 @@ with tracer.start_as_current_span("run-billing"):
             span.set_attribute("app.invoice.id", invoice)
             time.sleep(0.01)
 
+# TODO: flush buffered spans before the script exits (provider.shutdown())
 print("billing run complete")

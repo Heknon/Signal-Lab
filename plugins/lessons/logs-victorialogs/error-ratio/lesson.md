@@ -42,46 +42,52 @@ checks:
     and end with `| fields service.name, error_ratio`. Don''t filter the lines before `stats`: the total needs all of them.'
   success: 'About 1% for checkout and storefront, 0 for the rest. The total includes every httpx line, so this is a share
     of log volume, not of requests: compare it over time, not with your SLO.'
-hints: ['`count() if (<filter>) name` only counts the entries in the group that match the filter.', '`math a / b as c` adds
-    a field `c` to each row.', 'Answer: `_time:15m | stats by (service.name) count() if (severity_text:=ERROR) errors, count()
-    total | math errors / total as error_ratio | fields service.name, error_ratio`']
+hints:
+- 'Keep `_time:15m` unfiltered before `| stats` so `total` counts every log line; use `count() if (severity_text:=ERROR)` for the numerator.'
+- 'Pipe the aggregated rows into `| math errors / total as error_ratio` to compute the ratio per service.'
+- 'Finish with `| fields service.name, error_ratio` to drop the intermediate `errors` and `total` columns.'
 ---
 
-An error count on its own says little: 20 errors is bad for a service that
-logged 25 lines and noise for one that logged 20,000. Divide by the total
-and you can compare services, and the same service at different times.
+Raw error counts lie without a denominator. Twenty errors in 15 minutes is a full outage for a service that wrote 25 lines, and harmless background noise for one that wrote 200,000. Dividing errors by total volume lets you compare services of wildly different sizes—and compare the same service before and after a deploy.
 
-## Two counts in one pass
+## Conditional counts and `math` in one pass
 
-`stats` can compute several results per group, and `if (...)` restricts a
-result to the entries that match a filter:
+To compute a ratio, you need **both** the subset count (errors) and the total count in the same row. That means you must let *all* log lines enter `stats`, then apply a filter *inside* `count() if (...)`:
+
+```text
+all logs (_time:15m) ──▶ | stats by (scope.name)
+                             ├── count() if (severity_text:=WARN) ──▶ warns
+                             └── count()                          ──▶ total
+                         ──▶ | math warns / total as warn_ratio
+                         ──▶ | fields scope.name, warn_ratio
+```
+
+Here is a parallel example computing each logger's **WARN** share over the last 15 minutes:
 
 ```logsql
 _time:15m
-| stats by (service.name)
-    count() if (severity_text:=ERROR) errors,
+| stats by (scope.name)
+    count() if (severity_text:=WARN) warns,
     count() total
+| math warns / total as warn_ratio
+| fields scope.name, warn_ratio
 ```
 
-## Dividing
+- `count() if (<filter>) <alias>` counts only the entries in each group that match `<filter>`.
+- `math <expr> as <alias>` evaluates row-wise arithmetic (`+`, `-`, `*`, `/`, `%`, plus functions like `round(x, 0.01)`, `abs`, `min`, `max`) and attaches the new column to each row.
+- `fields ...` drops the intermediate numerator/denominator columns so the output table stays clean.
 
-The `math` pipe computes new fields from existing ones, row by row:
+## Common traps
 
-```logsql
-| math errors / total as error_ratio
-```
-
-It supports `+ - * / %`, `round(x, 0.01)`, `abs`, `min`, `max` and more. Then
-`fields service.name, error_ratio` keeps just the answer.
+> [!WARNING]
+> **Don't filter to `ERROR` before `| stats`!** If you write `_time:15m severity_text:=ERROR | stats ...`, only error lines reach `stats`—so `total` equals `errors` and every ratio becomes `1`. Also divide by `count()` (all lines), not `count() if (-severity_text:=ERROR)` (non-errors only).
 
 > [!TIP]
-> A ratio is only as good as its denominator. checkout's own logger writes
-> exactly one line per order, `placed` or `payment failed`, so filtering to
-> `scope.name:=shop.checkout` gives a real order failure ratio (second
-> example). Over all lines, the httpx chatter dilutes it.
+> **Watch your denominator.** Because `httpx` writes an `INFO` line on every outbound HTTP call, dividing errors by *all* log lines measures error share of *log volume*, not true request failure rate. Compare it as a trend over time—or filter to a logger that writes once per request (like `scope.name:=shop.checkout` in the second example) when you want a true request failure ratio.
 
 ## Try it
 
-For **each service**, return the share of its log lines from the last
-**15 minutes** that are at **ERROR**, as `error_ratio` between 0 and 1.
-Return only `service.name` and `error_ratio`.
+The starter query already computes `errors` and `total` per `service.name` over the last 15 minutes. Extend it to calculate `error_ratio` (between 0 and 1) for each service and return **only** `service.name` and `error_ratio`.
+
+**What to look for:** a compact two-column table with one row per service—roughly `0.01` (~1%) for `checkout` and `storefront`, and `0` for the other services.
+

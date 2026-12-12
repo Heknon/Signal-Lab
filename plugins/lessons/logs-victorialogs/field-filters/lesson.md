@@ -30,46 +30,61 @@ checks:
     severity_text:=ERROR', hint: 'Combine `_time:15m`, `service.name:=checkout` and `severity_text:=ERROR`, with spaces between
     them.', success: 'Each one is an order that failed after its payment was declined. The order id is in the message, not
     in a field, so searching for one means a word filter: `"dc8d4704db"`.'}
-hints: ['`field:value` matches a word inside the field; `field:=value` matches the whole value exactly.', 'Severity is in
-    `severity_text` (`INFO`, `WARN`, `ERROR`) and `severity_number` (9, 13, 17).', 'Answer: `_time:15m service.name:=checkout
-    severity_text:=ERROR`']
+hints:
+- 'Prefix a filter with `field:=value` to match a field''s exact value; separate multiple filters with spaces to AND them.'
+- 'Keep `_time:15m` and `service.name:=checkout`, then add a severity filter using `severity_text` (or `severity_number`).'
+- 'Severity names are uppercase (`INFO`, `WARN`, `ERROR`), so match error logs with `severity_text:=ERROR` (or `severity_number:>=17`).'
 ---
 
-VictoriaLogs stores each OTLP log record as a set of **fields**: the
-message in `_msg`, the timestamp in `_time`, and every resource and log
-attribute under its OpenTelemetry name.
+Searching `_msg` for the word `error` is a classic trap: it matches `"no error found"`, `"error_rate=0"`, and debug lines that merely mention an error handler, while missing genuine `ERROR` logs whose message says `"payment declined"`.
 
-| Field | Where it comes from |
-| --- | --- |
-| `_msg` | the log body |
-| `service.name`, `service.version`, `deployment.environment.name` | resource attributes |
-| `severity_text`, `severity_number` | the record's severity |
-| `trace_id`, `span_id` | the active span, when the line was logged inside one |
-| `scope.name` | the logger name, e.g. `shop.checkout` or `httpx` |
-| `app.chaos.error_rate`, ... | attributes passed with `extra={...}` |
+OpenTelemetry logs are **structured records**, not flat text files. VictoriaLogs stores every OTLP resource attribute, log attribute, and metadata field under its OpenTelemetry name so you can filter on exact fields instead of guessing text patterns:
 
-## Field filters
+```text
+OTLP Log Record ──▶ VictoriaLogs Fields
+                    ├── _time              (timestamp)
+                    ├── _msg               (log body)
+                    ├── service.name       (resource attribute)
+                    ├── severity_text      (INFO, WARN, ERROR)
+                    ├── severity_number    (9=INFO, 13=WARN, 17=ERROR)
+                    ├── trace_id, span_id  (active span context)
+                    └── scope.name, app.*  (logger name & custom attributes)
+```
 
-Put the field name and a colon in front of any filter from the last lesson
-to apply it to that field instead of `_msg`:
+## Field filter syntax
+
+Put `<field>:` in front of any filter from the previous lesson to target that field instead of `_msg`. Dotted OpenTelemetry names like `service.name` need no quoting:
+
+```logsql
+_time:15m service.name:=payments severity_text:=WARN
+```
+
+Notice the difference between `:` and `:=`:
+- `field:value` checks whether the **word** `value` appears inside the field.
+- `field:=value` checks whether the **entire field** equals `value` exactly.
 
 | Filter | Matches |
 | --- | --- |
-| `service.name:checkout` | the word `checkout` in `service.name` |
-| `service.name:=checkout` | `service.name` is exactly `checkout` |
-| `service.name:in(checkout, payments)` | one of several values |
-| `service.name:~"^(check\|pay)"` | regular expression |
-| `severity_number:>=13` | numeric comparison: WARN and above |
-| `-service.name:=loadgen` | every service but loadgen |
+| `service.name:=payments` | `service.name` is exactly `payments` |
+| `service.name:in(payments, storefront)` | `service.name` is any listed value |
+| `service.name:~"^(pay\|store)"` | `service.name` matches a regex |
+| `severity_number:>=13` | numeric comparison: `WARN` (13) and above |
+| `-service.name:=loadgen` | every service except `loadgen` |
+| `scope.name:=httpx` | lines written by the `httpx` logger |
 
-Field names containing dots need no quoting.
+Not sure what fields exist in a dataset? Run `_time:5m | field_names` to inspect every field name in use.
+
+## Common traps
 
 > [!TIP]
-> Filtering on a field is faster and safer than searching for a word.
-> `ERROR` as a word filter also matches a message that merely mentions
-> "error"; `severity_text:=ERROR` only matches what was logged at that level.
+> **Field filter vs. word filter:** Always filter log levels with `severity_text:=ERROR` (or `severity_number:>=17`), never a bare `ERROR` word filter. Field filters use dedicated indexes and never false-match message text.
+
+> [!WARNING]
+> **Case sensitivity:** `severity_text` values are uppercase (`INFO`, `WARN`, `ERROR`). `severity_text:=error` matches zero rows unless you wrap it with `i(error)`.
 
 ## Try it
 
-Return every **ERROR** log line from the **checkout** service in the
-**last 15 minutes**.
+The starter query already returns all logs from `checkout` over the last 15 minutes. Narrow it down to return only **ERROR** log lines from **checkout** in the **last 15 minutes**.
+
+**What to look for:** rows where `service.name` is `checkout` and `severity_text` is `ERROR`. Each line is a failed order (`order <id>: payment failed`), and you'll also see `trace_id` and `span_id` attached to every row.
+

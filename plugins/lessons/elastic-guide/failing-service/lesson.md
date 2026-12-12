@@ -47,37 +47,56 @@ quiz:
       answer: runtime
       explanation: "About 2% of cards are declined in normal traffic, so `CardDeclined` was there before the incident and didn't grow (it even drops a little: requests that fail on the injected fault never reach the card issuer). Always compare against what's normal: the new error group, and the one whose count follows the failure rate, is the incident."
       hint: Look at each group's occurrences over time. Which one was already there an hour ago?
+hints:
+  - "Start on the **APM → Services** inventory and compare each service's **Failed transaction rate**."
+  - "Open a failed `POST /api/checkout` trace from **storefront** and walk down the waterfall to find the deepest failed transaction whose children all succeeded."
+  - "Inspect that service's transaction metadata for `http.response.status_code`, then check its **Errors** tab to see which exception group spiked with the incident."
 ---
 
-Users report failed checkouts. The fault is already injected somewhere in
-the shop. Your job: find **where** it starts.
+Users are reporting failed checkouts. A fault is already active somewhere in the shop, and your job is to isolate the **source** service—not just the symptoms.
 
-## How failures propagate
+## Why multiple services turn red at once
 
-When a service fails, its callers usually fail as well: checkout gets an
-error from a dependency and returns its own error to storefront, which
-returns one to the user. So in the service list, several services go red at
-once. Only one of them is the **source**.
+In a synchronous call chain, failures bubble upward. When a leaf service returns an error, its caller usually fails too, often rewriting the HTTP status code along the way:
 
-Two signals help you tell them apart:
+```text
+[web]       POST /cart   ──► HTTP 502  (failure — victim)
+  └─ [orders]    POST /quote ──► HTTP 502  (failure — victim)
+       └─ [tax-calc]  POST /rate  ──► HTTP 503  (failure — SOURCE; children OK)
+```
 
-- **Failed transaction rate**: share of transactions with
-  `event.outcome: failure`. For HTTP servers that's a 5xx status (or a span
-  status of `ERROR`).
-- **Errors**: exceptions that were recorded on spans, grouped by type and
-  message. Only exceptions the code actually recorded show up here.
+Looking only at the service list can mislead you in two ways:
+1. **Callers look broken** even though their own code is fine.
+2. **Failure rates get diluted** on multi-endpoint services. If `web` serves both `/catalog` (healthy) and `/cart` (failing 40%), `web`'s overall failure rate looks much lower than `tax-calc`'s 40%.
 
-## A method that works
+## Failed transactions vs. Errors
 
-1. On the **service inventory**, see which services' failed transaction rate
-   went up.
-2. Open a failed trace from the top-most one (storefront's
-   `POST /api/checkout`).
-3. Walk down the waterfall. The source is the deepest failed transaction
-   whose children all succeeded.
-4. Check what you found against the **Errors** tab and against normal
-   traffic, so you don't chase a problem that was always there.
+Kibana APM surfaces two related but distinct failure signals:
+
+| Signal | Where it comes from | Watch out for |
+| --- | --- | --- |
+| **Failed transaction rate** | Share of transactions with `event.outcome: "failure"` (HTTP 5xx or span status `ERROR`) | Client errors (4xx) usually remain `success` unless the span is explicitly marked `ERROR` |
+| **Errors tab** | Exceptions explicitly recorded on spans, grouped by type and message | Includes **background noise** from normal traffic—not every error group is part of the incident |
+
+## A reliable triage workflow
+
+1. **Scan the service inventory**: note which services show an elevated failed transaction rate.
+2. **Grab a failed trace from the edge**: open **storefront → Transactions → `POST /api/checkout`**, filter or step to a failed trace sample, and open the waterfall.
+3. **Walk to the bottom of the red**: follow the failed transactions downward. The **source** is the deepest failed transaction whose children all succeeded. Check its `http.response.status_code`—the original status code only survives here before upstream services wrap it in a 502.
+4. **Separate signal from baseline in the Errors tab**: open the source service's **Errors** tab and check the occurrence timeline for each error group.
+
+> [!WARNING]
+> Never assume the first exception you see in the **Errors** tab caused the outage. Always check whether an error group was already occurring steadily before the incident started; the real culprit is the new group (or the one whose spike matches the failure-rate jump).
 
 > [!NOTE]
-> When you finish, use **Clear faults** in the Scenario drawer (or start
-> another lesson) to stop the failures.
+> When you finish, click **Clear faults** in the **Scenario** drawer (or move to another lesson) so the injected fault doesn't carry over.
+
+## Try it
+
+Open **Kibana APM** below (give the fault about a minute to appear in the charts) and trace the failing checkouts back to their source.
+
+**What to look for:**
+- Which service is the deepest failing transaction in a failed checkout trace, and what HTTP status code it returns.
+- Its current **Failed transaction rate** on the service overview.
+- Which error group on its **Errors** tab matches the incident versus normal background traffic.
+

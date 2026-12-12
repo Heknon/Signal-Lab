@@ -37,43 +37,68 @@ checks:
     logs`. Group by `service.name` only.
   success: payments only warns (card declines); checkout and storefront log the errors that follow. inventory hardly logs
     at all in normal traffic.
-hints: [Everything before the first `|` is the filter; each `|` then transforms the results., '`count() logs` names the result
-    column `logs`. Without a name it''s called `count(*)`.', 'Answer: `_time:15m severity_text:in(WARN, ERROR) | stats by
-    (service.name) count() logs`']
+hints:
+- 'Everything before the first `|` filters raw log lines: start with `_time:15m` and keep only WARN and ERROR severities (`severity_text:in(WARN, ERROR)` or `severity_number:>=13`).'
+- 'Pipe into `| stats by (service.name)` so you get one row per service (group by `service.name` only, not `severity_text`).'
+- 'Count rows and name the column `logs` with `count() logs` (you can optionally append `| sort by (logs desc)` to order by busiest service).'
 ---
 
-Filters pick log entries. **Pipes**, written after `|`, turn them into
-something else. The one you'll use most is `stats`:
+Reading individual log lines works when there are ten of them. When an alert fires and five services are logging thousands of lines a minute, scrolling through raw messages is a waste of time—you want a summary table first: *which service is shouting, and how loudly?*
+
+LogsQL splits every query into two phases connected by **pipes (`|`)**:
+
+```text
+[ filters ]                |  [ stats by (...) ]          |  [ sort / limit ]
+select matching log lines  ──▶ aggregate into summary rows ──▶ rank or trim results
+```
+
+Everything before the first `|` picks which log entries enter the pipeline. Each `|` stage transforms the output of the stage before it.
+
+## Aggregating with `stats`
+
+Here is a parallel example that counts how many lines each Python logger (`scope.name`) wrote in the last 15 minutes, sorted highest first:
 
 ```logsql
-_time:15m | stats by (severity_text) count() logs
+_time:15m
+| stats by (scope.name) count() total
+| sort by (total desc)
 ```
 
 | Part | Meaning |
 | --- | --- |
-| `stats by (severity_text)` | one result row per distinct `severity_text` |
-| `count()` | number of entries in each group |
-| `logs` | the name of the result column |
+| `stats by (scope.name)` | collapse entries into one row per distinct `scope.name` |
+| `count()` | count matching log entries in each group |
+| `total` | alias for the output column (default without an alias is `count(*)`) |
 
-Group by several fields with `by (service.name, severity_text)`, and compute
-several results at once: `count() logs, count_uniq(trace_id) traces`.
-Other functions include `sum`, `avg`, `min`, `max`, `quantile(0.95, field)`
-and `count_uniq`.
+You can group by multiple fields—`by (service.name, scope.name)`—and compute multiple metrics in one pass:
 
-## More pipes
+```logsql
+_time:15m service.name:=storefront
+| stats by (severity_text) count() lines, count_uniq(trace_id) traces
+```
 
-| Pipe | Does |
+Other built-in `stats` functions include `sum`, `avg`, `min`, `max`, `quantile(0.95, field)`, and `count_uniq(field)`.
+
+## Handy follow-up pipes
+
+| Pipe | What it does |
 | --- | --- |
-| `sort by (logs desc)` | order the rows |
-| `limit 10` | keep the first 10 |
-| `fields _time, _msg` | keep only these fields |
-| `field_names` | list the fields that occur, with counts |
+| `sort by (total desc)` | order rows descending (`asc` is default) |
+| `limit 10` | keep only the first 10 rows |
+| `fields _time, _msg` | project only the listed columns |
+| `field_names` | list every field seen in the matching logs, with counts |
+
+## Common traps
+
+> [!WARNING]
+> **Filter *before* `stats`, not after.** Once `| stats by (service.name) count() logs` runs, the output rows only have two columns: `service.name` and `logs`. Fields like `severity_text` no longer exist downstream of `stats`.
 
 > [!NOTE]
-> Without a `by` clause, `stats` returns a single row for everything that
-> matched.
+> Omitting `by (...)` collapses *all* matching logs into a single total row. Also watch `count()` vs. `count_uniq(trace_id)`: `count()` counts log lines, while `count_uniq(trace_id)` counts distinct requests.
 
 ## Try it
 
-Count the log lines at **WARN or ERROR** per **service** over the last
-**15 minutes**. Name the count `logs`.
+Count all **WARN and ERROR** log lines per **service** over the last **15 minutes**, naming the count column `logs`.
+
+**What to look for:** one row per service (`service.name` and `logs` columns). Notice that `payments` logs warnings on card declines, `checkout` and `storefront` log the resulting errors, and `inventory` stays quiet under normal traffic.
+

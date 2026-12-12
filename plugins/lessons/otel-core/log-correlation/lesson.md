@@ -20,26 +20,54 @@ checks:
   count: {max: 0}
 - {id: error-linked, type: log, title: The failure is logged at ERROR inside the failing span, severity: ERROR, correlated: true,
   in_span: refund}
-hints: [Move the `log.info`/`log.error` calls inside the `with tracer.start_as_current_span(...)` block.]
+hints:
+  - "OpenTelemetry only attaches `trace_id` and `span_id` to a log record if a span is *active* when `log.info` or `log.error` runs."
+  - "Look at the indentation in the `for` loop: both `log.info(\"refund requested\", ...)` and `if not ok: log.error(...)` execute outside the `with tracer.start_as_current_span(\"refund\")` block."
+  - "Move both the `log.info` call and the `if not ok:` block inside the `with` block so every log is emitted while `refund` is active."
 ---
 
-When a log record is emitted while a span is **active**, the SDK stamps it
-with that span's `trace_id` and `span_id`. That turns *"here's an error log"*
-into *"here's the error, and here's the whole request that led to it"*.
+Finding an `ERROR` log line during an outage is only half the puzzle. If that line isn't linked to a trace, you're stuck comparing timestamps across three services to guess which upstream request triggered it and what happened right before it failed.
 
-No extra code is needed, as long as you log **inside** the span. Logs written
-before the span starts, or after it ends, have no trace context.
+When you emit a log while a span is **active**, OpenTelemetry's logging bridge automatically reads the current `Context` and stamps the log record with that span's `trace_id` and `span_id`. No extra arguments or manual formatting required:
 
-```python
-with tracer.start_as_current_span("refund"):
-    log.info("refund requested", extra={"app.order.id": order_id})   # ← correlated
-log.info("done")                                                    # ← no trace id
+```text
+with tracer.start_as_current_span("create-label"):   # active: trace_id=a1b2, span_id=c3d4
+  │
+  ├── log.info("label requested")  ──► LogRecord { body, attrs, trace_id=a1b2, span_id=c3d4 }
+  │
+[span ends — context popped]
+  │
+  └── log.error("carrier timeout") ──► LogRecord { body, attrs, trace_id=none, span_id=none }
 ```
 
-Backends use this both ways. Elastic shows a trace's logs next to its
-waterfall, and from a log line you can open the trace.
+The only requirement is **scope**: log *inside* the span's `with` block, not before it starts or after it exits:
+
+```python
+with tracer.start_as_current_span("create-label") as span:
+    span.set_attribute("app.shipment.id", shipment_id)
+    log.info("label requested", extra={"app.shipment.id": shipment_id})  # correlated
+    if not ok:
+        log.error("carrier timeout", extra={"app.shipment.id": shipment_id})  # correlated
+
+# Logging here runs with no active span → orphaned log, no trace_id
+```
+
+> [!TIP]
+> Correlation works in both directions in observability backends (Elastic, Grafana, and Signal Lab): click a `trace_id` on an `ERROR` log to open its waterfall, or open a trace and inspect every log emitted during a specific span.
+
+### Common traps
+
+- **Logging in an `except` block outside the `with` statement.** If you wrap `with tracer.start_as_current_span(...):` inside a `try` and log the error in the outer `except`, the span has already ended before `log.error()` runs — your most important log line loses its `trace_id`. Put `try` / `except` *inside* the `with` block.
+- **Logging a "starting work" line right before opening the span.** That line gets emitted without trace context and disappears when you filter logs by `trace_id`.
+- **Manually injecting `trace_id` into `extra`.** The OpenTelemetry logging handler populates the structured `trace_id` and `span_id` fields on the OTLP `LogRecord` automatically; you don't need to copy them into `extra` yourself.
 
 ## Try it
 
-The starter logs around the spans instead of inside them. Fix it, run, then
-click a trace id in the **Logs** tab to jump to the exact span that wrote it.
+Run the starter **as-is** and open the **Logs** tab — all three log records appear without any trace link because they run outside the `refund` span.
+
+1. Move `log.info("refund requested", ...)` inside `with tracer.start_as_current_span("refund")`.
+2. Move the `if not ok:` check and its `log.error(...)` call inside the same `with` block.
+
+### What to look for
+
+In the **Logs** tab, every log line (including the `ERROR` record) should now display a clickable trace ID. Click it to jump straight to the exact `refund` span in the **Traces** tab.

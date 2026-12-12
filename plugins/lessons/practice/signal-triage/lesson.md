@@ -18,95 +18,126 @@ quiz:
         - {id: profile, label: "A profile, not span/metric/log telemetry"}
         - {id: none, label: "Nothing new: don't record it, or it's already covered"}
       answer: none
-      explanation: "The HTTP server instrumentation already records `http.server.request.duration`, a histogram by route, method and status code. Its `_count` series is a request counter: `rate(http_server_request_duration_seconds_count[5m])`. A second counter doubles the series for no new answer. Check what you already have before adding anything."
-      hint: What does HTTP server auto-instrumentation already emit for every request?
+      explanation: "HTTP server auto-instrumentation already emits `http.server.request.duration`, a histogram labelled by route, method, and status code. Every histogram exports a `_count` series, so `rate(http_server_request_duration_seconds_count[5m])` already gives requests per second. Adding a custom `api.requests` counter doubles your metric series and alert surface for zero new information."
+      hint: Before adding a new metric, check what series HTTP auto-instrumentation already exports for every request.
     - id: slow-query
       prompt: "A request sometimes takes 3 s. It runs about 40 SQL queries. You need to know which one took the time."
       options: *signals
       answer: span
-      explanation: "Where time went inside one request is what a trace shows. Database instrumentation creates a client span per query with the statement and duration, so the slow one stands out in the waterfall. A metric would tell you queries got slower on average, not which one did in this request."
-      hint: You care about one particular request, and the order and duration of the work inside it.
+      explanation: "Finding where time went inside a single request is what traces are built for. Database auto-instrumentation emits a client span per query with its statement and duration, so the 2.8 s offender jumps out in the waterfall. A metric only shows aggregate query latency across all requests, and logs lose the parent-child timing structure."
+      hint: You are debugging one specific slow request and need the exact ordering and duration of work inside it.
     - id: tier-filter
       prompt: "You want to filter slow traces by the customer's subscription tier (free, pro, enterprise)."
       options: *signals
       answer: span
-      explanation: "Set `app.user.tier` as a span attribute on the request span. Attributes on spans are what trace search filters on. With three values it would be fine on a metric too, but the question is about traces."
-      hint: Trace search filters on something that's attached to each span.
+      explanation: "Attach `app.user.tier` as a span attribute on the request span. Trace backends index span attributes so you can query `duration > 1s AND app.user.tier = enterprise`. Because it has only three values, it would also be safe on a metric, but a metric cannot filter individual traces."
+      hint: What piece of metadata do trace backends index for filtering slow traces?
     - id: cache-miss
       prompt: "During a request, the cache sometimes misses and falls back to the database. You want to see exactly when it happened on the trace timeline, with the cache key's namespace."
       options: *signals
       answer: event
-      explanation: "A span event is a timestamped point inside a span, with its own attributes: `span.add_event(\"cache.miss\", {\"app.cache.namespace\": ns})`. It shows up at the right moment in the waterfall. The database call that follows gets its own span from the database instrumentation. To count misses over time, use a metric as well."
-      hint: It's a moment, not a duration, and you want it inside the request's timeline.
+      explanation: "A span event marks a zero-duration timestamped moment inside an existing span, with its own attributes (`span.add_event(\"cache.miss\", {\"app.cache.namespace\": ns})`). Creating a child span for a sub-millisecond in-memory check adds unnecessary span overhead, while a log sits outside the waterfall timeline unless explicitly joined. (If you also want miss rate over time, pair it with a metric.)"
+      hint: It is a point in time rather than a duration, and you want it pinned directly onto the request waterfall.
     - id: tenant
       prompt: "The edge gateway knows the tenant id. Five services further down the call chain each need to put it on their own spans."
       options: *signals
       answer: baggage
-      explanation: "Baggage is context that propagates with the request, in a header, to every downstream service. Each service reads it and sets it as a span attribute (the baggage span processor can do that automatically). It is not telemetry by itself: it's sent on every outgoing call, so keep it small and never put secrets in it."
-      hint: The value has to travel across process boundaries with the request.
+      explanation: "Baggage is key-value context propagated in request headers across process boundaries. Downstream services read it and copy it onto their own spans (often via a baggage span processor). A span attribute stays local to the service that set it. Because baggage rides on every outbound HTTP/gRPC header, keep it tiny and never put secrets or PII in it."
+      hint: Span attributes stay in the process that set them. What mechanism carries context across service hops?
     - id: cpu
       prompt: "One span takes 2 s on its own: it calls no other service and no database. The pod's CPU is at 90%. Which function is burning it?"
       options: *signals
       answer: profile
-      explanation: "A CPU profiler samples stacks and tells you which functions use the time. Adding spans around functions until you find it is slow and changes what you measure. OpenTelemetry has a profiles signal in development; until then use a continuous profiler such as Pyroscope or py-spy."
-      hint: The trace already told you which span. The question is now about code inside it.
+      explanation: "A continuous CPU profiler (like Pyroscope or `py-spy`) samples call stacks at low overhead and shows the exact hot functions. Wrapping internal functions in manual spans until you stumble on the culprit is slow, adds observer effect, and floods your trace backend with micro-spans."
+      hint: The trace already narrowed the problem to one span. Now you need function-level visibility inside the runtime.
     - id: bodies
       prompt: "Someone proposes recording the full request and response body of every API call as span attributes, in case they're needed."
       options: *signals
       answer: none
-      explanation: "Bodies are large, often contain personal data or credentials, and are almost never read. Span attribute limits truncate them anyway. If something specific in them matters, record that as a small attribute, such as a body size, an item count or a validation error code."
-      hint: '"In case we need it" is the cost argument backwards. What would you actually query?'
+      explanation: "Recording full payloads 'just in case' explodes ingestion costs, gets truncated by SDK attribute length limits anyway, and almost always leaks PII, tokens, or credentials into a telemetry store with broad read access. Instead, extract the specific safe facts you actually query—such as `http.request.body.size`, item count, or a validation error code."
+      hint: '"In case we need it" ignores both ingestion cost and data-sensitivity boundaries. What specific question would you query?'
     - id: startup-config
       prompt: "At startup, the service reads its configuration: pool size, enabled feature flags, the region. You want it on record for when behaviour changes after a deploy."
       options: *signals
       answer: log
-      explanation: "A single structured INFO log at startup, with the values as attributes. It happens once per process, so a metric would be a series with one point, and there is no request to attach a span to. Static facts such as the version and region belong in resource attributes, which every signal then carries."
-      hint: It happens once per process, not per request.
+      explanation: "Emit one structured `INFO` log at startup with those values as attributes. There is no incoming request for a span, and a metric that increments once per boot creates a dead time series (worse if timestamped). Static identity facts like `service.version` and `cloud.region` belong in resource attributes so every signal inherits them automatically."
+      hint: This happens once per process boot, outside any request, and is not a numeric time series.
     - id: health-check
       prompt: "The load balancer calls `/healthz` on every pod every 2 seconds. Auto-instrumentation creates a span for each call."
       options: *signals
       answer: none
-      explanation: "On a quiet service, health checks can outnumber real requests, and they answer nothing. The load balancer already tracks failed checks. Exclude the route in the instrumentation (`OTEL_PYTHON_FASTAPI_EXCLUDED_URLS=healthz`) or drop those spans in the Collector."
-      hint: Who reads these spans, and what do they learn from them?
+      explanation: "Health probes every 2 seconds generate 43,200 spans per pod per day—often more than real traffic on quiet services—while answering nothing the load balancer does not already track. Drop them at the source (`OTEL_PYTHON_FASTAPI_EXCLUDED_URLS=healthz`) or filter them in the Collector."
+      hint: Ask who reads `/healthz` traces during an incident and whether the load balancer already tracks probe failures.
     - id: cart-size
       prompt: "Product wants the distribution of cart sizes across all checkouts. Support wants the cart size of one customer's slow checkout. Choose every signal you need."
       multiple: true
       options: *signals
       answer: [metric, span]
-      explanation: "Two questions, two signals. The distribution across all checkouts is an aggregate: a histogram metric, unsampled and cheap. One customer's checkout is an individual event: `app.cart.items` on the checkout span. Spans could approximate the distribution, but they're usually sampled and costly to aggregate."
-      hint: One question is about all checkouts, the other about one.
+      explanation: "Two distinct questions require two signals. Distribution across *all* checkouts is an unsampled aggregate—a histogram metric handles it cheaply and accurately. Inspecting *one* customer's slow checkout requires an individual trace—putting `app.cart.items` on the checkout span makes it visible there. Aggregating spans for product analytics is expensive and skewed by trace sampling."
+      hint: "Separate the two audiences: one asks about all checkouts in aggregate, the other asks about a single checkout."
     - id: bad-record
       prompt: "A batch job processes 10,000 records under one `import batch` span. One record is malformed and skipped. You want to know which, and why. Choose every signal that fits."
       multiple: true
       options: *signals
       answer: [event, log]
-      explanation: "Either works: a WARNING log with the record id and reason, emitted inside the batch span so it's correlated, or a span event on the batch span. A log survives trace sampling and is easy to search; an event sits on the timeline. What you shouldn't do is create 10,000 spans, one per record, to catch one failure."
-      hint: Don't create a span per record. What can attach a detail to the one span that exists?
+      explanation: "Both a correlated `WARNING` log (with the record id and parse error) and a span event on the `import batch` span work well. A log survives trace sampling and is easy to search across runs; a span event places the failure directly on the batch timeline. Never emit 10,000 child spans—one per record—just to catch occasional bad rows."
+      hint: Avoid creating 10,000 child spans. What lets you attach a single anomaly to the existing batch context?
     - id: email
       prompt: "Support wants to find a customer's traces. Someone suggests putting the customer's email address on every span."
       options: *signals
       answer: none
-      explanation: "Don't record the email. It's personal data, it ends up in a system with different access rules and retention than your user database, and erasure requests become hard. Use the internal, pseudonymous `app.user.id`; support can look up the id from the email in the admin tool."
-      hint: Is there an identifier that finds the same traces without the personal data?
+      explanation: "Never put raw email addresses in telemetry. Telemetry backends rarely support per-user GDPR/CCPA erasure and usually have wider internal access than your user database. Record an internal, pseudonymous identifier like `app.user.id` instead; support can resolve email -> user id in the admin tool."
+      hint: How can support look up a customer's traces without copying personal data into your telemetry store?
 hints:
-  - "Aggregates over all requests are metrics. One request in detail is a span. Something that happened, with context, inside or outside a request is a log or a span event."
-  - "Several answers are \"don't record it\". Think about who reads the data, and whether something already records it."
+  - "Start by asking whether the question is about **all** requests (metric) or **one** request (span/event/log)."
+  - "Check whether the data is already emitted by auto-instrumentation, or whether recording it introduces PII or noise—several answers are 'nothing new'."
+  - "Remember that baggage carries context across services (it isn't stored telemetry by itself), and profiling answers CPU/memory hotspots inside a single span."
 ---
 
-Knowing how to emit each signal is the easy part. The judgment is in
-choosing which one, or none. A rough guide:
+Most teams don't suffer from too little telemetry—they drown in the wrong kind. Someone adds a custom counter that duplicates an auto-instrumented histogram. Someone else wraps a 10,000-item loop in child spans, or dumps full request payloads onto traces "just in case." The bill climbs, queries time out, and during an actual outage nobody can find the one signal that answers the question.
 
-| Signal | Good for | Costs grow with |
-| --- | --- | --- |
-| Metric | Counts, rates, distributions over **all** requests; alerts; long retention | Number of series (attribute combinations) |
-| Span | **One** request in detail: timing, causality, high-cardinality attributes | Requests × spans per request (so it's often sampled) |
-| Span event | A timestamped moment inside a span | Same as spans |
-| Log | Something that happened, with context; also outside any request | Volume in bytes |
-| Baggage | Carrying a value to downstream services | Header size on every call |
-| Profile | Where CPU and memory go inside the code | Sampling rate |
+Knowing the SDK API for metrics, spans, and logs is the easy part. Senior-level observability is **signal triage**: matching each engineering question to the cheapest signal that answers it accurately—and knowing when to record nothing at all.
 
-And one more option for every need: **record nothing**, because it's
-already covered, nobody will read it, or you're not allowed to keep it.
+## A mental model for signal choice
 
-Each question below describes a real need. Pick the signal that answers it
-best. A few accept more than one answer and say so.
+Before writing a line of instrumentation, walk the question through this filter:
+
+```text
+Is this already emitted, pure noise, or sensitive PII?
+  ├── YES ──> Record nothing (or drop/exclude it)
+  └── NO
+       ├── About ALL requests (counts, rates, percentiles, alerts)? ──> Metric
+       ├── About ONE request's timing & dependencies?               ──> Span / Span attribute
+       ├── A timestamped moment inside an existing span?            ──> Span event
+       ├── An event with context (or outside any request)?          ──> Structured log
+       ├── Data that downstream services need in their headers?     ──> Baggage
+       └── Which function is burning CPU/RAM inside one span?       ──> Profiler
+```
+
+| Signal | Best for | Cost scales with | Poor fit for |
+| --- | --- | --- | --- |
+| **Metric** | Aggregates over **all** traffic; SLOs, alerts, long retention | Unique label combinations (cardinality) | Per-user/per-request IDs; debugging one slow call |
+| **Span** | **One** request's waterfall: latency breakdown, causality, high-cardinality IDs | Requests × spans per request (usually sampled) | Exact fleet-wide totals or long-term trends |
+| **Span event** | A point-in-time occurrence inside a span (retry, cache miss) | Same as spans | Work with meaningful duration (use a child span) |
+| **Log** | Discrete events with rich context, including startup/background work | Byte volume | Replacing trace waterfalls or high-frequency counters |
+| **Baggage** | Propagating small key-value context across service hops | Header size on every outbound call | Large payloads, secrets, or anything you expect to be stored automatically |
+| **Profile** | Function-level CPU and memory hotspots inside a process | Stack sampling rate | Cross-service latency or business-level filtering |
+
+> [!WARNING]
+> **"Just in case" is the most expensive phrase in observability.** Every span attribute, log line, and metric label has an ongoing storage, query, and compliance cost. If you cannot name the question it answers—or who will read it—don't emit it.
+
+## Common traps to watch for
+
+- **Duplicating auto-instrumentation.** HTTP and RPC libraries already emit duration histograms whose `_count` series gives you request rate by route and status code. Adding a hand-rolled request counter doubles cardinality for no new insight.
+- **Using traces for aggregates (or metrics for single requests).** Traces are typically head- or tail-sampled, so summing spans gives inaccurate business totals. Conversely, putting `user_id` or `order_id` on a metric explodes your time-series database.
+- **Leaking PII into telemetry.** Emails, credit cards, and raw request bodies belong in access-controlled application stores, not in a shared observability backend where deletion requests are painful. Use opaque internal IDs instead.
+
+> [!TIP]
+> Sometimes one feature has **two** audiences—for example, Product wants an aggregate distribution while Support wants to inspect a single customer's request. That is not duplication; it is two genuinely different questions needing two signals.
+
+## Try it
+
+Work through the 12 scenarios below. Each describes a concrete engineering request you will encounter in real code reviews.
+
+**What to look for:** Pay close attention to whether the question asks about *one* request or *all* requests, whether the data is already covered by existing instrumentation, and whether a few scenarios legitimately require **more than one** signal (those questions explicitly tell you so).
+

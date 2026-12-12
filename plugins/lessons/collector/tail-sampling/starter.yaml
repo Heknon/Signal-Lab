@@ -1,11 +1,13 @@
 processors:
   batch:
     timeout: 200ms
-  # TODO: a tail_sampling processor: errors, slow (> 500 ms) and ~10% of the rest
+  # TODO: define a tail_sampling processor with decision_wait: 2s and
+  #       policies for errors, latency > 500 ms, and ~10% baseline
 
 service:
   pipelines:
     traces:
       receivers: [otlp]
+      # TODO: add tail_sampling here, before batch
       processors: [batch]
       exporters: [otlphttp/lab]

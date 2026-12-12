@@ -28,7 +28,7 @@ quiz:
         - {id: held, label: "Hypothesis held"}
         - {id: rejected, label: "Hypothesis rejected, but ran to the end"}
         - {id: aborted, label: "Aborted: the abort condition fired and the fault was removed"}
-      explanation: The abort line is the promise you make before starting. It fired, and the lab removed the fault on its own.
+      explanation: "The abort line is a hard contract you set before injecting anything. Once storefront p95 crossed 1.5 s, automation pulled the fault immediately—no human debate, no waiting for the 90 s timer."
     - id: signal
       prompt: Which metric shows the *cause* rather than the symptom? Check in Grafana.
       options:
@@ -36,28 +36,45 @@ quiz:
         - {id: latency, label: "Storefront p95 latency"}
         - {id: errors, label: "Storefront error rate"}
       answer: pending
-      explanation: Requests queued for a connection. That's saturation, the S in USE, and it rises before latency does.
+      explanation: "Requests queued waiting for the single database connection. That queue depth is saturation—the S in the USE method—and it spikes before upstream latency catches up."
     - id: errors
       prompt: Did the shop return errors during the fault?
       options:
         - {id: "no", label: "Barely: requests waited instead of failing"}
         - {id: "yes", label: "Yes, most requests failed"}
       answer: "no"
-      explanation: Saturation shows up as latency first. Alerting on errors alone would have missed this.
+      explanation: "Pool saturation manifests as climbing latency long before timeouts or 5xx errors appear. If your only safety net is an error-rate alert, you will miss saturation until queues have already backed up across the whole stack."
 ---
 
-Some experiments go wrong in ways you didn't expect. The **abort condition**
-is the line you agree on *before* starting: cross it and the fault is
-removed, no discussion.
+Every chaos experiment carries a risk that your hypothesis is not just wrong—it is *dangerously* wrong. That is why every experiment needs an **abort condition**: an automated kill-switch you agree on *before* starting.
 
-This experiment shrinks the inventory service's database connection pool to
-**1** while traffic rises. Requests start queueing for a connection, and
-latency climbs everywhere upstream.
+Two rules make abort conditions actually protect production:
 
-The steady state is storefront p95. The hypothesis limit is 1 s, and the
-abort condition is 1.5 s. Watch what happens to the red line.
+1. **Automated, not manual:** when a graph spikes, humans hesitate ("maybe it'll settle down in 10 seconds"). Automated checks pull the fault the instant the threshold trips.
+2. **Stricter than customer pain:** set the abort line well below your full outage threshold so you stop while impact is still minor and reversible.
+
+**Hypothesis:** `storefront` p95 stays under **1.0 s** when `inventory`'s database connection pool shrinks to **1 connection** under **12 req/s**.
+
+## Why saturation escalates fast
+
+When you inject a fixed 300 ms delay, latency steps up to a flat plateau. **Saturation** behaves differently. With only one database connection serving 12 requests per second, requests arrive faster than the single connection can drain them:
+
+```text
+incoming requests (12/s) ──▶ [ pending queue grows... ] ──▶ 1 DB connection
+```
+
+Requests do not immediately error out—they *wait*. As the queue grows, wait time compounds, holding upstream handlers open in `checkout` and `storefront` until p95 latency runs away.
+
+## What to watch on the live chart
+
+The steady-state query tracks `storefront` p95 latency, with a dashed **1.0 s** hypothesis limit and a solid red **1.5 s** abort line:
+
+1. **Baseline (30 s):** normal traffic and low, flat p95.
+2. **Fault + load spike (up to 90 s):** traffic jumps to 12 req/s and `inventory`'s DB pool drops to 1. Watch the curve climb past the 1.0 s dashed line and keep rising until it hits the red **1.5 s** abort line.
+3. **Automatic abort & recovery (40 s):** the moment the abort fires, the lab restores the pool immediately—cutting the fault short—and you watch the backlog drain back to baseline.
 
 > [!NOTE]
-> The experiment also raises traffic through the load generator. While it's
-> running, open Grafana and look at inventory's `db_client_connection_*`
-> metrics: which one moves first?
+> While the experiment runs, open **Grafana Explore** and query `db_client_connection_pending_requests` alongside `storefront` error rate. Notice two things: the pending-request queue spikes *before* `storefront` p95 peaks, and HTTP 5xx errors barely move.
+
+Once the recovery phase finishes, answer the questions below.
+

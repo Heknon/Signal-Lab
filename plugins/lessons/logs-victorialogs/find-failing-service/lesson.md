@@ -60,34 +60,50 @@ hints:
   - "Errors from a service that called something else usually describe the call. Look for the service whose errors don't."
 ---
 
-Users report failed checkouts. A fault is injected somewhere in the shop.
-Find **where** it starts, using only logs.
+Users are reporting failed checkouts. A fault has been injected somewhere in the shop, and your job is to pinpoint **where** it originates using only logs.
 
-## Grafana Explore with VictoriaLogs
+## Why error counts alone can mislead you
 
-Open **Grafana Explore** below. The **VictoriaLogs** data source is
-selected, and the query field takes LogsQL.
+In a multi-service call chain, failures travel **upward**:
 
-- The **Logs** view lists lines; click one to see all of its fields, with
-  buttons to filter for or against a value.
-- The **log volume** histogram above the lines shows how many lines match
-  over time, split by level. A fault shows up as a step.
-- A `| stats by (...)` query switches the result to a table or graph.
+```text
+storefront ──▶ checkout ──┬──▶ inventory
+                          └──▶ payments
+```
 
-> [!NOTE]
-> The VictoriaLogs data source is a Grafana plugin that Grafana downloads on
-> first start. If Explore doesn't list it, use **VMUI** instead: it's
-> VictoriaLogs' own UI and takes exactly the same queries.
+When a downstream service fails, every upstream caller typically logs an `ERROR` too—about the failed HTTP call (`HTTP 502`, `payment failed`, etc.). That means the service with the *most* errors is often a **victim**, not the **root cause**. The true source is the deepest service whose error messages describe an internal problem rather than a failed downstream call.
 
-## A method that works
+## Using Grafana Explore with VictoriaLogs
 
-1. **Count errors per service.** More than one service will show up: when
-   a call fails, the caller usually logs an error too.
-2. **Read the messages.** An error about a failed call points down the
-   chain. The service whose errors are about itself is your culprit.
-3. **Follow one request.** Take a `trace_id` from the culprit's error and
-   read every line of that trace in time order.
+Open **Grafana Explore** below with the **VictoriaLogs** data source selected, type LogsQL into the query box, and press **Shift + Enter**:
+
+- **Time picker:** Grafana automatically injects the selected time range into your query, so you don't need to type `_time:5m` manually (just pick **Last 5 minutes** or **Last 15 minutes** in the top-right).
+- **Log volume histogram:** sits above the log list and splits lines by severity over time—a newly injected fault shows up as a clear step increase in red `ERROR` bars.
+- **Field inspection:** click any log row to expand all of its structured OTLP fields (`service.name`, `trace_id`, `app.*` attributes) and click the `+` / `-` magnifying-glass icons to filter in or out.
+- **Stats view:** adding `| stats by (...)` automatically switches Explore to a table or graph.
 
 > [!NOTE]
-> When you finish, use **Clear faults** in the Scenario drawer (or start
-> another lesson) to stop the failures.
+> The VictoriaLogs Grafana plugin downloads on first start. If Explore doesn't list VictoriaLogs yet, open **VMUI** (VictoriaLogs' built-in UI)—it runs the exact same LogsQL queries.
+
+## A 3-step triage method
+
+1. **Count errors per service** to map the blast radius:
+   ```logsql
+   severity_text:=ERROR | stats by (service.name) count() errors | sort by (errors desc)
+   ```
+2. **Read each affected service's messages and fields.** Ignore lines that complain about a downstream call; focus on the service whose own `_msg` reports a local failure, then expand one row to inspect its `app.*` attributes.
+3. **Trace one failure end-to-end.** Copy a `trace_id` from the root-cause error and pull every line for that trace oldest-first:
+   ```logsql
+   trace_id:="<paste-trace-id>" | sort by (_time)
+   ```
+   Reading the lines in chronological order shows how the fault entered the leaf service and cascaded back out to the edge.
+
+## Try it
+
+Give the injected fault about 30–60 seconds to show up in the logs, then use **Grafana Explore** and the 3-step method above to answer the investigation questions below.
+
+**What to look for:** a sudden step up in `ERROR` volume on the histogram, three affected services in your `stats` breakdown (with one service untouched), a consistent internal error message carrying a custom `app.chaos.*` field, and a clear chronological cascade when you sort one `trace_id` by `_time`.
+
+> [!NOTE]
+> When you finish, click **Clear faults** in the Scenario drawer (or switch to another lesson) to stop the injected failures.
+

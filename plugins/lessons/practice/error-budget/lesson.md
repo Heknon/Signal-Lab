@@ -35,41 +35,67 @@ checks:
     negative number here is quite possible.
   alternatives: ['1 - (1 - (sum(rate(http_server_request_duration_seconds_count{service_name="storefront", http_response_status_code!~"5.."}[1h]))
       / sum(rate(http_server_request_duration_seconds_count{service_name="storefront"}[1h])))) / (1 - 0.99)']
-hints: [The allowed error ratio for a 99% SLO is `1 - 0.99 = 0.01`., Wrap the starter in `1 - (1 - (...)) / (1 - 0.99)`.]
+hints:
+  - "First find the observed error ratio from the starter's availability SLI: `error_ratio = 1 - SLI`."
+  - "Next compute the fraction of the budget spent by dividing `error_ratio` by the allowed error ratio for a 99% SLO (`1 - 0.99`, i.e. `0.01`)."
+  - "Finally subtract the budget spent from `1` so `1` means untouched, `0` means exhausted, and negative numbers mean overspent: `1 - (error_ratio / allowed)`."
 ---
 
-An SLO of 99% says 1% of requests may fail. That 1% is the **error
-budget**: an amount of unreliability you have agreed to accept and can
-spend.
+A 100% reliability target sounds noble until you try to live under it: every deploy, database migration, and dependency upgrade becomes a threat, so engineering velocity grinds to a halt. On the flip side, shipping without any reliability guardrails burns out on-call and drives users away.
+
+An **error budget** resolves that tension with arithmetic. If your SLO is **99%**, you have explicitly agreed that **1%** of requests may fail over the window. That 1% is a budget to be spent intentionally—on feature launches, experiments, and planned risk—not hoarded at 100%.
+
+## The error-budget math
 
 ```text
-allowed error ratio = 1 - SLO                       # 0.01 for 99%
-budget used         = observed error ratio / allowed error ratio
-budget remaining    = 1 - budget used               # 1 = untouched, 0 = spent, < 0 = overspent
+  allowed error ratio = 1 - SLO                             # 0.01 for 99%, 0.001 for 99.9%
+  observed error ratio = 1 - SLI                            # share of requests that failed
+  budget used          = observed error ratio / allowed
+  budget remaining     = 1 - budget used                    # 1 = untouched, 0 = spent, < 0 = overspent
 ```
 
-Over 30 days at 99%, the budget is 1% of the month's requests, or 7.2
-hours of total outage. A day with 5% errors spends five days' worth.
+### Worked example (99.9% SLO over 30 days)
 
-## How budgets drive decisions
+- **Allowed error ratio:** `1 - 0.999 = 0.001` (0.1% of requests, or **43.2 minutes** of complete outage).
+- **Scenario A:** Observed error ratio is **0.04%** (`0.0004`). Budget used = `0.0004 / 0.001 = 0.40` (40%). **Budget remaining = `0.60`** (60% left—keep shipping).
+- **Scenario B:** A bad deploy pushes errors to **0.15%** (`0.0015`). Budget used = `0.0015 / 0.001 = 1.50`. **Budget remaining = `-0.50`** (overspent by 50%—trigger the freeze policy).
 
-The point of the budget is that it replaces an argument with a number.
+## How teams turn the number into action
 
-- **Budget left:** ship features, run experiments, take planned risks such
-  as migrations or chaos tests. Unused budget is reliability nobody asked for.
-- **Budget running low:** slow down risky changes, prioritise the
-  reliability work the last incidents pointed at.
-- **Budget spent:** a release freeze for anything but fixes, as agreed in
-  advance with product, until the window recovers.
+| Budget remaining | What it means | Pre-agreed engineering action |
+| --- | --- | --- |
+| **> 50%** | Healthy headroom | Ship features normally, run migrations, run chaos experiments |
+| **10% – 50%** | Burning faster than planned | Slow high-risk changes; prioritize reliability fixes from recent incidents |
+| **<= 0%** | Budget exhausted | Pause feature launches (fixes and rollbacks only) until the rolling window recovers |
 
-Agreeing on that policy *before* the budget runs out is what makes it work.
+The policy only works if Product and Engineering sign off on it **before** an outage empties the budget.
+
+## Parallel example in MetricsQL
+
+Here is how you compute remaining error budget for a different service (`payments`) with a **99.5% SLO** (`allowed = 1 - 0.995 = 0.005`) over 1 hour:
+
+```metricsql
+# Parallel example: remaining 1h error budget for `payments` at 99.5% SLO
+1 - (
+  1 - (
+    sum(increase(http_server_request_duration_seconds_count{service_name="payments", http_response_status_code!~"5.."}[1h]))
+      /
+    sum(increase(http_server_request_duration_seconds_count{service_name="payments"}[1h]))
+  )
+) / (1 - 0.995)
+```
+
+> [!WARNING]
+> **Two common formula mistakes:**
+> 1. **Dividing the SLI instead of `(1 - SLI)`** by the allowed error ratio—that divides `~0.99` by `0.01` and produces `~99`, not the budget used.
+> 2. **Returning `budget used` instead of `1 - budget used`**, which flips the sign of healthy vs. exhausted.
 
 > [!NOTE]
-> Real SLOs use a 28- or 30-day window, either rolling or calendar-aligned.
-> The lab's metrics only go back a few hours, so this lesson uses one hour.
-> The arithmetic is the same: replace `[1h]` with `[30d]`.
+> Production SLOs use a 28- or 30-day rolling window. Because this lab's metrics only span a few hours, the query uses `[1h]`. In production, the math is identical—just swap `[1h]` for `[30d]`.
 
 ## Try it
 
-The starter is the storefront's availability SLI over the last hour. Turn
-it into the **share of the error budget remaining** for a 99% SLO.
+The starter query already computes `storefront`'s 1-hour availability SLI (`good / total`). Wrap it so the query returns the **share of the 1-hour error budget remaining** for a **99% SLO**.
+
+**What to look for:** A single scalar row: `1` means zero 5xx errors in the last hour, `0` means the 1% budget is completely used up, and a negative number means the storefront is over budget (which can happen if chaos faults are running in the shared lab).
+
